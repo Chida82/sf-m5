@@ -29,7 +29,6 @@ Useful narrower checks:
 
 ```sh
 ./ds4_test --server
-./ds4_test --logprob-vectors
 ./ds4_test --long-context
 ./ds4_test --tool-call-quality
 ./ds4_test --metal-kernels
@@ -40,9 +39,6 @@ What they cover:
 - `--server`: request parsing, chat rendering, streaming, tool-call parsing,
   thinking controls, KV disk-cache bookkeeping, and other server-side logic.
   This is the best quick check for API and prompt-rendering changes.
-- `--logprob-vectors`: compares local token bytes and top-logprob slices against
-  official DeepSeek V4 Flash continuation vectors. This catches tokenizer,
-  template, attention, and logits regressions.
 - `--long-context`: runs a long-context story fact-recall regression from
   `tests/long_context_story_prompt.txt`. The model must retrieve spelled-out
   person-number assignments from a long prose prompt and return `Name=number`
@@ -54,16 +50,8 @@ What they cover:
 The runner defaults to `ds4flash.gguf`. Override paths when needed:
 
 ```sh
-DS4_TEST_MODEL=/path/to/model.gguf ./ds4_test --logprob-vectors
-DS4_TEST_VECTOR_FILE=/path/to/official.vec ./ds4_test --logprob-vectors
+DS4_TEST_MODEL=/path/to/model.gguf ./ds4_test --long-context
 DS4_TEST_LONG_PROMPT=/path/to/prompt.txt ./ds4_test --long-context
-```
-
-For CUDA-specific changes, test on a CUDA machine:
-
-```sh
-make
-make cuda-regression
 ```
 
 For CPU portability, at least verify that the CPU target still builds:
@@ -80,7 +68,7 @@ because of a kernel bug in macOS.
 
 For GGUF or quantization work, use the official-continuation scorer in
 `gguf-tools/quality-testing`. The test compares how much probability a local
-GGUF assigns to official DeepSeek V4 Flash continuations, token by token.
+GGUF assigns to official continuations, token by token.
 
 Build the scorer:
 
@@ -92,10 +80,10 @@ Then score old and new GGUFs against the same manifest and compare:
 
 ```sh
 gguf-tools/quality-testing/score_official OLD.gguf \
-  gguf-tools/quality-testing/data/manifest.tsv /tmp/old.tsv 4096
+  gguf-tools/quality-testing/data/<model>/manifest.tsv /tmp/old.tsv 4096
 
 gguf-tools/quality-testing/score_official NEW.gguf \
-  gguf-tools/quality-testing/data/manifest.tsv /tmp/new.tsv 4096
+  gguf-tools/quality-testing/data/<model>/manifest.tsv /tmp/new.tsv 4096
 
 python3 gguf-tools/quality-testing/compare_scores.py /tmp/old.tsv /tmp/new.tsv
 ```
@@ -106,7 +94,7 @@ continuations.
 
 ## Speed Regression Tests
 
-Use `ds4-bench` for throughput regressions. It reports instantaneous prefill and
+Use `sf-m5-bench` for throughput regressions. It reports instantaneous prefill and
 generation speed at context frontiers, not one whole-run average. Prefill is
 incremental: each row measures only the newly processed suffix since the
 previous frontier.
@@ -114,8 +102,8 @@ previous frontier.
 Default linear sweep:
 
 ```sh
-./ds4-bench \
-  -m ds4flash.gguf \
+./sf-m5-bench \
+  -m mistral5.gguf \
   --prompt-file speed-bench/promessi_sposi.txt \
   --ctx-start 2048 \
   --ctx-max 65536 \
@@ -140,5 +128,5 @@ python3 speed-bench/plot_speed.py /tmp/ds4-speed.csv --title "Machine t/s"
 For debugging a failing generation, keep the trace:
 
 ```sh
-./ds4-server --trace /tmp/ds4-trace.txt ...
+./sf-m5-server --trace /tmp/ds4-trace.txt ...
 ```

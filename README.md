@@ -1,58 +1,13 @@
-<p align="center">
-  <img src="logo.svg" alt="DwarfStar logo" width="220">
-</p>
+# sf-m5
 
-**DwarfStar** aims to be the best way to run a few excellent large
-language models on consumer hardware (that is, hardware that people
-can actually own). To reach this goal, we are building
-a small native inference engine optimized first for
-**DeepSeek V4 Flash** (including the experimental vision model),
-**DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
-**[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)** (text and vision on Metal, CUDA and ROCm),
-and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
-If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text and images on Metal, CUDA and ROCm.
-The code is self-contained and
-deliberately narrow, not a general GGUF runner: you need to use the
-GGUF files the project produces, that are part of the project
-itself.
-
-We test things in integration: model loading, prompt rendering,
-tool calls, KV state, the HTTP server, and the coding agent are built and tested together.
-The repository also includes tools and data for GGUF, imatrix, quality, and speed.
-
-## Supported hardware
-
-* **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
-* **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
-* **ROCm** on Strix Halo systems such as the Framework Desktop.
-
-This project would not exist without **llama.cpp and GGML**, make sure to read
-the acknowledgements section, a big thank you to Georgi Gerganov and all the
-other contributors.
-
-**Model support is intentionally opportunistic**. The project follows the best open
-weights for useful local machine sizes, especially 128 GB laptops and 256/512 GB
-workstations. A model may be removed when a better replacement arrives.
-
-# So, what can I do with this software?
-
-* You can run a very capable models in your consumer hardware, a MacBook, a DGX Spark, or a Strix Halo for example. Even if you have not enough RAM, with SSD streaming, you can run it at a decent speed.
-* You can use multiple CUDA cards as a multi-user LLM server. Ada Lovelace, including L40S, is supported: newer models can run here even when their other inference implementations require newer GPUs. Our eight-L40S Flash setup has reached about 126 t/s aggregate generation with 16 sessions.
-* Using two 128 GB Macs connected with RDMA, you can run 4-bit DeepSeek Flash or GLM 5.3 Flash with tensor parallelism. Larger GLM 5.2 quants need larger machines, such as Mac Studios.
-* You can also use pipeline paralellism to glue together multiple systems to sum their RAM and run larger models.
-
-## Motivations
-
-* Capable open-weight models now fit on high-end personal machines.
-* DeepSeek V4 Flash and PRO, GLM 5.2, tolerate aggressive routed-expert quantization.
-* Compressed KV caches and fast local SSDs make long contexts practical.
-* The idea of an inference system specialized for a few models.
-
-# AI full disclosure
-
-* This software is developed with **strong assistance from AI coding agents** and with humans leading the ideas, testing, and debugging. We say this openly because it shaped how the project was built. If you are not happy with AI-developed code, this software is not for you. The acknowledgement below is equally important: this would not exist without `llama.cpp` and GGML, largely written by hand.
+`sf-m5` is a specialized fork of [ds4 / DwarfStar](https://github.com/antirez/ds4)
+by Salvatore Sanfilippo and contributors, reduced to **Mistral 5 Nano and
+Flash** on **Apple Metal**. The upstream commit this fork sits on is not
+written here: ask git, which cannot go stale --
+`git describe --tags --match 'sync-*' --abbrev=0` for the last sync, or
+`git merge-base HEAD upstream/main` for the base itself.
+Everything that works here works because of ds4, llama.cpp and GGML; see
+`LICENSE` and the acknowledgements below.
 
 ## Acknowledgements to llama.cpp and GGML
 
@@ -67,284 +22,112 @@ quant layouts and tables, CPU quant/dot logic, and certain kernels. For this
 reason, and because we are genuinely grateful, we keep the GGML authors copyright
 notice in our `LICENSE` file.
 
-## Status
+## Why this fork exists
 
-The software is currently very fast changing. Consider it beta quality.
-Before each release, a big QA run is executed, however instabilities
-and regressions are definitely possible.
+ds4 is built around a few models rather than as a general GGUF runner, and it
+is meant to be read and changed with a coding agent: a working template to
+adapt to your model and hardware, not a product that covers every setup. This
+fork pushes both ideas to the end: one model family, one backend, and nothing
+else in the tree. Code for other models, other GPU backends and the bundled
+agent is deleted, not hidden behind flags. The result is a source tree small
+enough that a person, or an LLM, can load it and see how Mistral 5 actually
+runs, which makes it cheap to try an idea, measure it and keep or drop it.
 
-# How to use this project?
+Metal is the only GPU backend because the only hardware this fork is developed
+and tested on is an Apple M5 Max.
 
-I (Salvatore) believe that the way projects should be shipped and used changed because of AI. The main differences today are:
+## Scope
 
-1. With AI, users can modify the software in significant ways with low efforts, costs, and even lacking deep domain knowledge about the task they want to accomplish. For instance, a DwarfStar user with a specific hardware setup can ask a coding agent to improve the inference speed of this software for the specific hardware setup, asking the model to reach the maximum prefill and generation speed without impacting correctness, and also asking to do a deep QA pass.
-2. Similiarly, because of "1", software may be shipped in a different way than before. It must be more a working template for the biggest use cases, without trying to cover every possible setup. If DwarfStar showcases a few good implementations of tensor parallel execution, the code will work as a rail for implementing the same feature in specific conditions, for a new model, and so forth.
+Two models, one code path: Mistral 5 Nano (95B parameters, 7B active) and
+Mistral 5 Flash (422B, 24B active) share the `mistral5` architecture and
+every kernel; they differ only in shape numbers. One process serves one of
+them. The CPU implementation remains for reference and tests. Vision, built-in
+MTP, the HTTP server, the disk KV cache, SSD streaming and the inherited
+TP/RDMA/pipeline plumbing are kept. There is no bundled agent binary; connect
+an external client to the server (`docs/CLIENTS.md`). Other architectures are
+refused at load time.
 
-So, while this project attempts to be usable for the featured models and the most common hardware setups, I ask you, if you have access to coding agents, to consider using coding agents as an interface to discover the project, make modifications, create personalized setups. This way you can likely do more than what we ship, and certain things that are not documented or implemented, and that you require, are potentially very easy to achieve.
-
-## Start Here
-
-```sh
-git clone https://github.com/antirez/ds4.git
-cd ds4
-```
-
-Choose your build. The platform guides cover prerequisites, memory sizing,
-and hardware-specific setups:
-
-| Platform guide | Build |
-| --- | --- |
-| [Metal on Apple Silicon](docs/METAL.md) | `make` |
-| [DGX Spark](docs/DGX_SPARK.md) | `make cuda-spark` |
-| [Strix Halo / Framework Desktop](docs/STRIX_HALO.md) | `make strix-halo` |
-| [One or more CUDA cards, including Ada/L40S](docs/CUDA_MULTI_GPU.md) | `make cuda-generic` |
-
-For a first run on a 96 or 128 GB machine, download DeepSeek V4 Flash Q2:
+## Build
 
 ```sh
-./download_model.sh ds4f-q2
+make            # sf-m5, sf-m5-server, sf-m5-bench, sf-m5-eval
+make test       # model-less tests, seconds
+make cpu        # CPU-reference binaries under their own names (sf-m5-cpu*)
 ```
 
-Downloads go in `gguf/`. Repeat the command to resume an interrupted download.
-Leave memory for the context and runtime buffers as well as the model.
-See [other models](docs/MODELS.md) or use [SSD streaming](docs/SSD_STREAMING.md)
-on a smaller Mac.
+## Models
 
-## Everyday Use
-
-Once built and with a model downloaded:
+GGUFs live once in the shared Hugging Face cache; `download.sh` runs
+`hf download`, links the file under `gguf/` and verifies its SHA-256. It never
+copies a GGUF into the repository.
 
 ```sh
-./ds4
-./ds4 -p "Explain Redis streams in one paragraph."
-./ds4-agent
-./ds4-server --ctx 32768
+./download.sh                 # list the seven files
+./download.sh nano-best       # 54.49 GiB, also links ./mistral5.gguf (the default -m)
+./download.sh flash-best      # 226.32 GiB
+./download.sh flash-balanced  # 147.41 GiB
 ```
 
-The default model is `ds4flash.gguf`, a link updated by main-model downloads.
-Pass `-m FILE` to choose explicitly. Commands normally run from the repository
-root; use `--chdir /path/to/ds4` when launching elsewhere.
+| Component | Experts | Size |
+|---|---|---:|
+| `nano-best` | MXFP4 | 54.49 GiB |
+| `nano-balanced` | MXFP4 up, Q2_K down | 45.66 GiB |
+| `nano-compact` | Q2_K | 36.82 GiB |
+| `nano-smallest` | IQ2_XXS up, Q2_K down | 33.76 GiB |
+| `flash-best` | MXFP4 | 226.32 GiB |
+| `flash-balanced` | calibrated Q2_K | 147.41 GiB |
+| `flash-smallest` | IQ2_XXS up, Q2_K down | 133.75 GiB |
 
-The server listens at `http://127.0.0.1:8000` by default; see [serving](docs/SERVER.md)
-for API access and multiple sessions.
+Every file carries the MTP layer and the BF16 vision encoder.
 
-The interactive CLI keeps a multi-turn conversation. Use `/help`, `/read FILE`,
-`/ctx N`, and `/quit`. Ctrl+C interrupts generation and returns to the prompt.
-Run each binary with `--help` for its full options.
-
-### Native coding agent
-
-`ds4-agent` runs inference directly, without a separate HTTP server. It keeps
-the token history and live model state together, shows prefill progress, and
-uses the model's native tool format. DeepSeek and GLM have their own templates.
-
-Use `/hints on` for occasional, brief explanations of the programming choices
-behind the work, and `/hints off` to stop them. Changes take effect at the next
-conversation boundary without rebuilding the cached context. New and resumed
-sessions start with hints off.
-
-The agent can look up an earlier exchange with ordinary shell commands. For
-example, `grep -nF 'build failed' "$DS4_CHAT_LOG"` finds the original lines
-even after context compaction. The file lives under `~/.ds4/chatlogs/` and
-records each line of your messages and the agent's replies with a turn number
-and a speaker. Tool entries give the name, path when available, and outcome.
-Private reasoning and tool output are omitted.
-
-Each new chat gets its own file. When you resume a saved session, the new log
-starts with the history up to that save. For sessions saved by older versions,
-the agent can recover only the messages still in the saved context. The logs
-stay on disk after exit and are readable only by your user by default.
-
-Sessions are stored in `~/.ds4/kvcache`:
-
-| Command | Action |
-| --- | --- |
-| `/save` | Save the current session |
-| `/list` | List saved sessions |
-| `/switch <sha>` | Resume a session |
-| `/del <sha>` | Delete a saved session |
-| `/strip <sha>` | Keep text and title, removing the large KV payload |
-
-Compatible local KV snapshots avoid rebuilding the prompt. Stripped sessions
-and network TP restores require prefill. Sessions containing images cannot yet
-be saved. Saved conversations and traces may contain private information.
-
-For Pi, OpenCode, Codex CLI, or Claude Code, use `ds4-server` instead and follow
-the [client setup guide](docs/CLIENTS.md).
-
-### Models, images, and speculation
-
-[Models and vision](docs/MODELS.md) lists the supported downloads and memory
-requirements. DeepSeek Vision Experimental uses a different checkpoint from
-Flash 0731; GLM 5.3 Flash and Qwen3.8 Flash Next add vision to the same text
-model through a separate encoder.
-
-DeepSeek V4.1 Flash text and vision run on Metal; text also runs on a DGX Spark.
-Q2 runs with SSD streaming on one 128 GB Mac or Spark, or resident across two
-Macs or two Sparks using RDMA. Q4 needs SSD streaming or a 512 GB Mac.
-Engram tables remain on disk in every mode, so use a fast
-local SSD. See the [model guide](docs/MODELS.md#deepseek-v41-flash) for downloads
-and setup.
-
-With the matching encoder passed as `--vision FILE`, use `/read image.png`
-in the CLI or `view_image` in the native agent.
-
-For [Mistral 5](docs/MODELS.md#mistral-5), run `./download_model.sh mistral5`
-to compare the files before downloading anything. On a 128 GB machine
-I'd start with `./download_model.sh mistral5-nano-best`. On a 64 GB Mac
-I'd use `mistral5-nano-balanced`. Both have the image encoder built in.
-
-Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
-with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.
-It is the starting option for 64 GB Macs.
-The GGUF also contains 95.37 GiB of original BF16 n-grams, read directly
-from disk rather than loaded into RAM. Keep it on a fast SSD. Start with 8K context:
+## Running
 
 ```sh
-./download_model.sh qwen38-q2
-./ds4 --ctx 8192 --prefill-chunk 1024
+./sf-m5 -p "Explain the CAP theorem in three sentences."
+./sf-m5 --mtp -p "..."                      # built-in MTP speculative decoding
+./sf-m5 -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf \
+        --ssd-streaming -p "..."            # Flash on a 128 GB Mac
+./sf-m5-server --ctx 262144 --mtp           # OpenAI/Anthropic-compatible server, port 8006
 ```
 
-The download fetches one 137.10 GiB file and updates `ds4flash.gguf`.
-Add `--mtp` for speculative decoding. The larger
-`qwen38-q4k` target is also available. Download the optional vision encoder
-with `./download_model.sh qwen38-vision` and pass it with `--vision`.
-See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
+Flash does not fit in 128 GB of RAM: `--ssd-streaming` keeps the dense
+weights resident and reads routed experts from the SSD into a GPU cache
+(about 63 GiB of slots by default on a 128 GB Mac; `--ssd-streaming-cache-experts`
+changes it). `docs/SSD_STREAMING.md` and `docs/MISTRAL5.md` explain the
+mechanism.
 
-In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
-The n-gram table takes up 38 GiB of the 62 GiB GGUF, but you can leave it
-on the SSD. That's how we ran Q4 on the three machines we used for
-development. We fed it the first 8,192 tokens of *I promessi sposi* and let
-it write another 96. We used greedy decoding and a warm disk cache.
-Speeds are in tokens/s.
+## Vision
 
-| Machine | Read the prompt | Generate | Generate with `--mtp` |
-| --- | ---: | ---: | ---: |
-| M5 Max (40 GPU cores, Metal) | 1,832 | 69.2 | 79.3 |
-| DGX Spark (CUDA) | 2,300 | 35.7 | 40.5 |
-| Gorgon Halo (Radeon 8065S, ROCm) | 1,445 | 25.5 | 30.1 |
+Images go through the encoder built into the GGUF:
 
 ```sh
-./download_model.sh qwen4-35b-q4k
-./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
+./sf-m5 --image photo.png -p "Describe this image."
 ```
 
-How much `--mtp` helps depends on the text. When we tried 1,024 tokens
-of C from Redis, the Mac went from 71 to 105 tokens/s, the Spark from
-36 to 50 and Gorgon from 26 to 38.
+`--vision FILE` overrides the built-in encoder.
 
-If you want to keep the routed experts in BF16 too, download the
-unquantized model (105.91 GiB). You can still leave the n-grams on the SSD.
+## Directional steering
 
-```sh
-./download_model.sh qwen4-35b-bf16
-./ds4 -m gguf/Qwen4-35B-A3B-BF16.gguf
-```
+The steering options (`--dir-steering-file`, `--dir-steering-ffn`,
+`--dir-steering-attn`, `/steer`, `dir-steering/`) are kept, as in every
+StarForge child, but the Mistral 5 Metal graph does not apply them: a vector
+file is accepted and the output is unchanged. The steering hooks live in the
+DeepSeek V4 graph, which Mistral never runs; this is upstream's behaviour,
+not a cut made here.
 
-Both files include Qwen's BF16 vision encoder. Once you get the prompt,
-try `/read image.png`. If you already downloaded the text-only version,
-run the same download command again. It checks the file and downloads
-just the extra 861 MiB.
+## Serving (sfctl)
 
-See the [Qwen4 guide](docs/QWEN4_35B.md) for memory requirements, more
-benchmarks and a comparison of the two models.
+`sfctl/` runs the server as an on-demand launchd service on port 8914 with two
+variants, `m5-nano` and `m5-flash`, one at a time. See `sfctl/README.md`.
 
-Speculative decoding is opt-in. GLM and Qwen use `--mtp`. V4 Flash DSpark
-needs a matching support GGUF. Qwen4-35B uses exact sampling automatically.
-See [speculative decoding](docs/SPECULATIVE_DECODING.md) for setup and
-when to use `--mtp-exact-sampling` with the other models.
+## Development and verification
 
-### Output and power
+`AGENTS.md` is the entry point for work in this tree. Every change passes
+`make test` (the output must name the tests that ran), then the model-backed
+gate: greedy output of Nano, plain and with `--mtp`, and an image prompt must
+stay byte-identical to upstream at the merge-base, at the same speed. The
+StarForge orchestrator runs the same comparison as `tools/parity-check.sh sf-m5`.
 
-Thinking is enabled by default. Use `--nothink` or `/nothink` for direct
-answers, and `--think` or `/think` to enable it again.
-For V4.1, `ds4` and `ds4-agent` also accept
-`--think-level 25` or `/think 25`: 1 to 100 sets the reasoning effort, and
-0 disables thinking. `--think` selects 75, `--think-max` selects 100.
-Changing the level in a conversation rebuilds its cached prefix.
-The normal sampling defaults are temperature 1, top-p 1, and min-p 0.05;
-`--temp 0` selects greedy output.
+## Licence
 
-For DeepSeek V4, `--power N` trades throughput for lower sustained GPU load.
-The default is 100. V4.1 and GLM currently require `--power 100`.
-
-You can steer DeepSeek V4 Flash, V4.1 Flash, GLM 5.3 Flash and Qwen3.8
-Flash Next with `--dir-steering-file FILE`. In the CLI and the local agent,
-`/steer F` changes the strength for subsequent tokens without rebuilding
-the KV cache. The CLI can also ease off automatically. For instance,
-`--dir-steering-fade 32` brings FFN steering down to zero over the first
-32 tokens of each reply. The [steering guide](dir-steering/README.md)
-includes a [V4.1 Flash 1214 vector and examples](dir-steering/README.md#deepseek-v41-flash)
-for direct replies and thinking mode.
-
-`--prefix-file FILE` preloads complete `USER:` / `ASSISTANT:` pairs before
-the live conversation. A turn marker must start a line, roles must alternate,
-and the last turn must be `ASSISTANT:`. To supply just the first few words
-of each reply, try `./ds4 --nothink --inject "Once upon a time" -p "Tell me a story."`
-With thinking enabled, `--inject` starts the reasoning.
-
-### Perplexity
-
-How surprising is a piece of code to the model? You can try it on DwarfStar
-itself and compare two quantizations of the same model.
-
-```sh
-./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --perplexity-file ds4.c -n 1000
-```
-
-DwarfStar reads the first 32 tokens as context. Then, for each of the next
-1,000 tokens, it measures the probability the model gave the token that
-actually comes next in the file. The text is used as is, without any chat
-formatting. `avg_nll` is log perplexity in nats per token and `ppl` is its
-exponential. Lower means the model found the text more predictable.
-Use the same file, tokenizer and number of scored tokens for both runs.
-The prefix and the tokens you score must fit in `--ctx`.
-
-## Capability Evaluation
-
-`ds4-eval` runs embedded capability regression tests against a real GGUF.
-These are DwarfStar integration checks, not official leaderboard scores.
-
-```sh
-./ds4-eval -m ds4flash.gguf --trace /tmp/ds4-eval.txt
-./ds4-eval -m ds4flash.gguf --suite hard-smoke
-./ds4-eval -m ds4flash.gguf --suite hard --retry-incomplete
-```
-
-The default suite is `core`; `--suite all` runs core and hard cases.
-`--list-cases` lists tests without loading a model. `--plain` selects
-non-interactive output, and `--regrade-trace FILE` scores an existing trace
-without generating again. Sources and licenses are in [EVAL_DATA.md](EVAL_DATA.md).
-For inference correctness and release checks, read [testing](docs/TESTING.md).
-
-## Speed
-
-This recorded DeepSeek V4 Flash Q2 sweep uses an M5 Max with 128 GB RAM,
-2048-token continued-prefill intervals, and 128 greedy generation tokens per
-frontier. It is a baseline, not a fresh benchmark of every commit.
-
-![M5 Max Flash Q2 throughput](speed-bench/m5_max_ts.svg)
-
-See [performance and benchmarking](docs/PERFORMANCE.md) for the full numbers,
-DGX Spark results, comparison conditions, and benchmark commands.
-
-## Detailed Guides
-
-- [Models and vision](docs/MODELS.md): Flash, PRO, GLM, Qwen, and matching encoders.
-- [Qwen3.8 Flash Next](docs/QWEN38_FLASH_NEXT.md): model setup, MTP, vision, and validation.
-- [Qwen4-35B-A3B](docs/QWEN4_35B.md) covers the original BF16 model, calibrated Q4 expert weights and n-gram memory options.
-- [SSD streaming](docs/SSD_STREAMING.md): run larger than RAM and size the cache.
-- [Inference across machines](docs/DISTRIBUTED.md): two-Mac TP/RDMA and layer pipelines.
-- [Speculative decoding](docs/SPECULATIVE_DECODING.md): DSpark, GLM and Qwen MTP, and sampling.
-- [Serving](docs/SERVER.md): APIs, images, batching, and disk KV caches.
-- [Coding agent clients](docs/CLIENTS.md): Pi, OpenCode, Codex CLI, and Claude Code.
-- [Performance](docs/PERFORMANCE.md): reproducible measurements and recorded baselines.
-- [Testing and development](docs/TESTING.md): regression tests, debugging, and model-building tools.
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request.
-
-## Logo
-
-The DwarfStar logo was designed by hand by Salvatore Sanfilippo, made more
-graphical with AI, and manually reworked by Ben Gnomino, whose human touch made
-it rock.
+MIT. `LICENSE` is inherited unchanged from ds4 and includes the GGML notice.

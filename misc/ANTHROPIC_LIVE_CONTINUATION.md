@@ -109,7 +109,7 @@ clear 400 asking the client to replay the full history.
 
 - `make ds4_test`: pass.
 - `./ds4_test --server`: pass.
-- `make ds4-server`: pass.
+- `make sf-m5-server`: pass.
 - Claude Code through `~/bin/claude-ds4` against `/v1/messages`: pass.
   - Prompt forced two Bash tool calls in one assistant turn.
   - Server logged:

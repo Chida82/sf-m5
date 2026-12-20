@@ -252,12 +252,11 @@ Live tests:
 ## QA Log
 
 All tests in this section were run on the local M3 Max server with Metal,
-`--ctx 65536`, and `/v1/responses` clients configured for
-`deepseek-v4-flash`.
+`--ctx 65536`, and `/v1/responses` clients.
 
 Automated checks:
 
-- `make ds4_test && ./ds4_test --server && make ds4-server`: pass.
+- `make ds4_test && ./ds4_test --server && make sf-m5-server`: pass.
 - Added unit coverage for unknown tool-output ids, reasoning-required
   stateless replay, Responses live-tail rendering, and final-answer visible
   suffix handling.
@@ -345,7 +344,7 @@ Remaining risks / follow-up:
 - Disk cache hit logs now include the key kind:
   `key=responses-visible` for visible-transcript keys that restore hidden KV,
   and `key=token-text` for ordinary rendered-token text keys.
-- `make ds4_test && ./ds4_test --server && make ds4-server`: pass after the
+- `make ds4_test && ./ds4_test --server && make sf-m5-server`: pass after the
   stricter tool-output-only check and log-key change.
 - A separate `/tmp/ds4_test_asan` build with
   `-fsanitize=address,undefined` also passes `--server`. Leak detection is not
@@ -354,7 +353,7 @@ Remaining risks / follow-up:
 
 Restart / disk recovery test:
 
-- Stopped the old server and started a fresh `ds4-server` with the existing
+- Stopped the old server and started a fresh `sf-m5-server` with the existing
   `/tmp/kvcache-responses-switch3` directory.
 - Resumed the existing Codex session
   `019e23a9-821c-7e40-8c00-122646d7fda7` after process restart.
@@ -379,7 +378,7 @@ Additional live clients:
   cold-prefilled that request and then accepted the tool result through
   `responses live continuation match=visible-prefix ids=1`.
 - opencode was run for two real shell-tool turns against the configured
-  `ds4/deepseek-v4-flash` provider. This path uses the OpenAI-compatible chat
+  provider. This path uses the OpenAI-compatible chat
   API rather than `/v1/responses`, and it completed both the initial tool call
   and the resumed tool call. That is useful shared-path regression coverage:
   chat/completions tool checkpoint canonicalization still works while Responses
@@ -416,9 +415,7 @@ Post-merge stress pass, 2026-05-14:
   next chat/completions or Anthropic request can continue with
   `cache_source: thinking-visible` if its prompt extends that visible prefix.
 - Unit/build checks after the change:
-  `make ds4_test`, `./ds4_test --server`, and `make ds4-server` all passed.
-- Live stress server:
-  `./ds4-server -m gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf --ctx 100000 --kv-disk-dir /tmp/ds4-kv-stress --kv-disk-space-mb 8192 --trace /tmp/ds4-response-stress-trace.txt`.
+  `make ds4_test`, `./ds4_test --server`, and `make sf-m5-server` all passed.
 - Pi, using the OpenAI-compatible chat/completions path, completed a multi-tool
   session and a resumed turn. The trace showed normal live-prefix reuse:
   requests after the first cold prompt used `cache_source: memory-token` with

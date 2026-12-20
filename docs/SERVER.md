@@ -5,10 +5,10 @@
 ## Start locally
 
 ```sh
-./ds4-server --ctx 32768
+./sf-m5-server --ctx 32768
 ```
 
-The default address is `http://127.0.0.1:8000`. Use `--host 0.0.0.0` to listen
+The default address is `http://127.0.0.1:8006`. Use `--host 0.0.0.0` to listen
 on other interfaces. Restrict access to trusted clients; for an Internet-facing
 deployment, put authentication and TLS in front of the server.
 
@@ -16,7 +16,7 @@ deployment, put authentication and TLS in front of the server.
 address or provide access control.
 
 The selected build chooses the backend. Pass `-m FILE` for an explicit model.
-Use `--chdir /path/to/ds4` when starting outside the project directory so
+Use `--chdir /path/to/sf-m5` when starting outside the project directory so
 relative runtime files such as Metal kernels can be found.
 
 ## APIs
@@ -29,15 +29,15 @@ relative runtime files such as Metal kernels can be found.
 | `POST /v1/completions` | Text completions |
 | `POST /v1/messages` | Anthropic-style messages |
 
-The Flash and PRO names accepted by the model endpoints are compatibility
+Names accepted by the model endpoints are compatibility
 aliases, not separate loaded models. The GGUF passed at startup selects the model.
 
 `GET /v1/models` and `GET /v1/models/{id}` include `architecture.input_modalities` and `architecture.output_modalities`. Input modalities are `["text", "image"]` when the loaded engine has vision enabled, otherwise `["text"]`; output modalities are always `["text"]`. Compatibility aliases report the same loaded-engine capabilities.
 
 ```sh
-curl http://127.0.0.1:8000/v1/chat/completions \
+curl http://127.0.0.1:8006/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"Explain Redis streams."}],"stream":true}'
+  -d '{"model":"mistral-5-nano","messages":[{"role":"user","content":"Explain Redis streams."}],"stream":true}'
 ```
 
 Chat, Responses, and Anthropic support tools and SSE streaming. Reasoning is
@@ -46,15 +46,13 @@ sampling and output-budget fields are supported; explicit request parameters
 take precedence over defaults.
 
 The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
-For DeepSeek, thinking is on by default. `reasoning_effort=max` selects Think
-Max only with sufficient context; otherwise it falls back to normal thinking.
-`xhigh` maps to normal thinking, not Think Max. Use `think:false`, a disabled
+Use `think:false`, a disabled
 thinking object, or a non-thinking model alias for direct answers.
 
 ## Multiple sessions
 
 ```sh
-./ds4-server --ctx 4096 --batched-session 4
+./sf-m5-server --ctx 4096 --batched-session 4
 ```
 
 Without `--batched-session`, there is one resident session. With it, the server
@@ -63,44 +61,21 @@ Choose context and slot count together: a context that fits once may not fit
 four times. Idle slots can be cached before reuse; active requests are not evicted.
 
 Where the model supports it, the slots share one prefill workspace instead of
-each keeping its own, so an extra slot costs only its caches. That matters most
-for Qwen3.8 Flash Next, whose transients are sized by the prefill chunk rather
-than by the context: at the default chunk they run to several GiB per session.
-The startup line reports both figures.
-
-| Backend/model | Decode execution |
-| --- | --- |
-| Metal, resident Flash | Native shared-expert/QKV batching where supported |
-| Metal, resident V4.1 Flash | Native decoding for 2-8 sessions |
-| Metal RDMA TP, V4.1 Flash | Native decoding for 3-8 sessions; ordered fallback for two |
-| Metal SSD streaming, V4.1 Flash | Ordered fallback |
-| Metal, GLM 5.2 | Ordered fallback |
-| Metal, GLM 5.3 | Native batching through 2051 visible tokens; ordered fallback afterward |
-| Metal, Qwen3.8 Flash Next with resident weights | Native batching of the shared work; recurrent state, caches and PLE history stay per session |
-| CUDA, supported multi-GPU Flash TP layout | Native grouped decode and mixed prefill/decode |
-| Metal, Qwen3.8 Flash Next with SSD expert streaming | Ordered fallback with per-session streaming workspaces |
-| Single-GPU CUDA, including Spark | Ordered fallback |
+each keeping its own, so an extra slot costs only its caches. The startup line reports both figures.
 
 Fallback executes the rows separately. It provides concurrency and scheduling
 fairness, not the aggregate speedup of native batching. Native grouping may
-change floating-point reduction order slightly. V4.1 sessions containing images
-use the ordered fallback.
+change floating-point reduction order slightly.
 
 Long prefills yield to active decoders in bounded intervals, normally 128
-tokens. `--mixed-prefill-quantum N` changes that interval for testing. While
-nothing is decoding, a V4.1 slot prefills in the engine's own chunk.
-Session-batched serving uses ordinary target decoding, except Qwen3.8 on
-Metal, where `--mtp` also batches speculative decoding with resident weights
-and uses ordered speculative cycles with SSD expert streaming. Its
-`--mtp-exact-sampling` mode uses ordinary batches for nonzero-temperature
-requests. Other models do not use MTP/DSpark while session batching is active.
-For the eight-L40S example, see [CUDA GPUs](CUDA_MULTI_GPU.md#serve-multiple-users).
+tokens. `--mixed-prefill-quantum N` changes that interval for testing.
+Session-batched serving uses ordinary target decoding; MTP is not used while
+session batching is active.
 
 ## Images
 
-For Qwen4-35B-A3B, start `ds4-server` with either the Q4 or the BF16 GGUF.
-The server loads the built-in encoder at startup. For models with a
-separate encoder, pass the matching `--vision FILE` as described in the
+The Mistral 5 GGUFs include the encoder; the server loads it at startup.
+For an older text-only GGUF, pass the matching `--vision FILE` as described in the
 [model guide](MODELS.md#vision).
 
 OpenAI chat and Responses accept inline PNG/JPEG data URIs. Anthropic accepts
@@ -113,7 +88,7 @@ a 64 MiB HTTP body.
 Disk caching saves useful prefixes across slot reuse and server restarts:
 
 ```sh
-./ds4-server --ctx 100000 \
+./sf-m5-server --ctx 100000 \
   --kv-disk-dir /tmp/ds4-kv --kv-disk-space-mb 8192
 ```
 
@@ -130,7 +105,7 @@ Defaults are intended to avoid saving fragile token boundaries. For unusual
 workloads, the controls are `--kv-cache-min-tokens`,
 `--kv-cache-cold-max-tokens`, `--kv-cache-continued-interval-tokens`,
 `--kv-cache-boundary-trim-tokens`, and `--kv-cache-boundary-align-tokens`.
-Check `./ds4-server --help` for their defaults.
+Check `./sf-m5-server --help` for their defaults.
 
 Quantization variants may share compatible prefixes. Add
 `--kv-cache-reject-different-quant` for same-quant reuse only.
@@ -139,7 +114,7 @@ private. It is disposable; stop the server before clearing it.
 
 ## Tool history and debugging
 
-For DeepSeek, the server preserves sampled DSML tool blocks and assigns
+The server preserves sampled tool blocks and assigns
 unguessable tool IDs. Replaying those IDs avoids retokenizing a differently
 formatted JSON history. The bounded replay map can be stored in cache files.
 When exact replay is unavailable, canonical rendering may require rebuilding
