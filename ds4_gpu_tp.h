@@ -21,9 +21,6 @@ typedef int (*ds4_gpu_tp_big_exchange_fn)(void *ud, uint32_t layer,
                                         uint64_t seq, const void *out,
                                         void *in, uint64_t bytes);
 
-/* CUDA: optional pinned slab shared by an integrated GPU and the transport.
- * NULL requests the ordinary device tensor plus host staging fallback. */
-ds4_gpu_tensor *ds4_gpu_tp_slab_alloc(uint64_t bytes);
 
 int ds4_gpu_tp_init(uint32_t rank, ds4_gpu_tensor *slab,
                     uint64_t gpu_flags_off, uint64_t out_off, uint64_t vec_bytes,
@@ -50,12 +47,10 @@ int ds4_gpu_tp_gate_prefetch_plan(uint32_t gate,
                                 const uint64_t *offsets, const uint64_t *bytes,
                                 uint32_t count);
 /* Coordinator-only drafting is replicated; verification remains sharded. */
-void ds4_gpu_tp_suspend_expert_sharding(int suspend);
 /* No-op when TP is not bound. */
 void ds4_gpu_tp_keepalive_pause(int paused);
 /* GLM attention head ownership; the caller zeros unowned heads and exchanges
  * the output-projection partials at the big gate. */
-void ds4_gpu_tp_set_attn_head_split(int enabled);
 
 #ifdef __cplusplus
 }

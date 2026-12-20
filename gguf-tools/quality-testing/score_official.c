@@ -1,6 +1,5 @@
 #include "ds4.h"
 #include "ds4_distributed.h"
-#include "ds4_gpu_args.h"
 #include "ds4_ssd.h"
 #include "ds4_tp.h"
 
@@ -23,18 +22,13 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "usage: %s MODEL manifest.tsv OUT.tsv [ctx] "
             "[--quality] [--rendered-prompt] "
-            "[--gpu-vram N[,N,...]|auto] [--gpu-devices N[,N,...]] "
-            "[--cuda-tensor-parallel] "
-            "[--ssd-streaming] [--ssd-streaming-cold] "
+            "[--ssd-streaming] "
             "[--ssd-streaming-cache-experts N|NGB] "
-            "[--ssd-streaming-preload-experts N] "
+            ""
             "[--dump-first-logits PATH] "
             "[--max-cases N] "
             "[--continued-prefill N] "
             "[--session-batch N] "
-#ifdef DS4_TEST_HOOKS
-            "[--mtp-model FILE] [--verify-batch 1..6] "
-#endif
             "[--tensor-parallel --role coordinator --listen HOST PORT "
             "[--transport auto|rdma|tcp]]\n",
             prog);
@@ -682,22 +676,13 @@ int main(int argc, char **argv) {
     bool ctx_set = false;
     bool quality = false;
     bool rendered_prompt = false;
-    const char *gpu_vram_arg = NULL;
-    const char *gpu_devices_arg = NULL;
-    bool cuda_tensor_parallel = false;
     bool ssd_streaming = false;
-    bool ssd_streaming_cold = false;
     uint32_t ssd_streaming_cache_experts = 0;
     uint64_t ssd_streaming_cache_bytes = 0;
-    uint32_t ssd_streaming_preload_experts = 0;
     const char *first_logits_path = NULL;
     int max_cases = 0;
     int continued_prefill = 0;
     int session_count = 1;
-#ifdef DS4_TEST_HOOKS
-    const char *mtp_path = NULL;
-    int verify_batch = 0;
-#endif
     ds4_dist_options dist = {0};
     ds4_tp_options tp = {0};
 
@@ -722,31 +707,12 @@ int main(int argc, char **argv) {
         }
         if (tp_parse == DS4_TP_CLI_MATCHED) continue;
 
-#ifdef DS4_TEST_HOOKS
-        if (!strcmp(arg, "--mtp-model")) {
-            mtp_path = need_arg(&i, argc, argv, arg);
-            continue;
-        }
-        if (!strcmp(arg, "--verify-batch")) {
-            verify_batch = parse_positive_int(need_arg(&i, argc, argv, arg), arg);
-            if (verify_batch > 6) die("--verify-batch must be between 1 and 6");
-            continue;
-        }
-#endif
         if (!strcmp(arg, "--quality")) {
             quality = true;
         } else if (!strcmp(arg, "--rendered-prompt")) {
             rendered_prompt = true;
-        } else if (!strcmp(arg, "--gpu-vram")) {
-            gpu_vram_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--gpu-devices")) {
-            gpu_devices_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--cuda-tensor-parallel")) {
-            cuda_tensor_parallel = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             ssd_streaming = true;
-        } else if (!strcmp(arg, "--ssd-streaming-cold")) {
-            ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
             if (!ds4_parse_streaming_cache_experts_arg(
                     need_arg(&i, argc, argv, arg),
@@ -757,9 +723,6 @@ int main(int argc, char **argv) {
                         "a positive count or <number>GB\n");
                 return 2;
             }
-        } else if (!strcmp(arg, "--ssd-streaming-preload-experts")) {
-            ssd_streaming_preload_experts =
-                (uint32_t)parse_positive_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--dump-first-logits")) {
             first_logits_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--max-cases")) {
@@ -788,26 +751,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "score_official: %s\n", tp_err);
         return 2;
     }
-#ifdef DS4_TEST_HOOKS
-    if (verify_batch && (!mtp_path || session_count != 1 ||
-                         dist.role != DS4_DISTRIBUTED_NONE))
-        die("--verify-batch requires --mtp-model and one session without pipeline execution");
-#endif
     if (tp.role == DS4_TP_WORKER || dist.role == DS4_DISTRIBUTED_WORKER) {
-        die("score_official: start workers with ./ds4");
+        die("score_official: start workers with ./sf-m5");
     }
 
     ds4_engine_options opt = {
         .model_path = model_path,
-#ifdef DS4_TEST_HOOKS
-        .mtp_path = mtp_path,
-        .dspark = mtp_path != NULL,
-#endif
-#ifdef __APPLE__
         .backend = DS4_BACKEND_METAL,
-#else
-        .backend = DS4_BACKEND_CUDA,
-#endif
         .n_threads = 0,
         .context_size = ctx_size,
         .placement_ctx_hint = ctx_size,
@@ -815,12 +765,9 @@ int main(int argc, char **argv) {
         .share_session_prefill_workspace = session_count > 1,
         .ssd_streaming_cache_experts = ssd_streaming_cache_experts,
         .ssd_streaming_cache_bytes = ssd_streaming_cache_bytes,
-        .ssd_streaming_preload_experts = ssd_streaming_preload_experts,
         .warm_weights = false,
         .quality = quality,
-        .cuda_tensor_parallel = cuda_tensor_parallel,
         .ssd_streaming = ssd_streaming,
-        .ssd_streaming_cold = ssd_streaming_cold,
         .distributed = dist,
         .tp = tp,
     };
@@ -836,32 +783,7 @@ int main(int argc, char **argv) {
     }
 
     ds4_engine *engine = NULL;
-    if (gpu_vram_arg || gpu_devices_arg) {
-#ifdef __APPLE__
-        die("score_official: CUDA GPU placement is unavailable on macOS");
-#else
-        ds4_gpu_config gpu_cfg = {0};
-        bool skip_cuda = false;
-        char gpu_err[256];
-        if (parse_gpu_vram_arg(gpu_vram_arg, gpu_devices_arg,
-                               &gpu_cfg, &skip_cuda,
-                               gpu_err, sizeof(gpu_err)) != 0) {
-            fprintf(stderr, "score_official: %s\n", gpu_err);
-            return 2;
-        }
-        if (skip_cuda) {
-            die("score_official: --gpu-vram 0 is not supported");
-        }
-        if (ds4_engine_create_with_gpu_config(&engine, &opt, &gpu_cfg) != 0) {
-            die("failed to open model");
-        }
-#endif
-    } else {
-        if (cuda_tensor_parallel) {
-            die("score_official: --cuda-tensor-parallel requires --gpu-vram or --gpu-devices");
-        }
-        if (ds4_engine_open(&engine, &opt) != 0) die("failed to open model");
-    }
+    if (ds4_engine_open(&engine, &opt) != 0) die("failed to open model");
 
     if (tp.role == DS4_TP_LEADER) {
         ds4_tp_identity tp_id = {
@@ -912,10 +834,6 @@ int main(int argc, char **argv) {
     const int n_vocab = ds4_engine_vocab_size(engine);
     float *logits = malloc((size_t)n_vocab * sizeof(logits[0]));
     if (!logits) die("out of memory");
-#ifdef DS4_TEST_HOOKS
-    float *verify_logits = verify_batch ? malloc((size_t)(verify_batch + 1) * n_vocab * sizeof(float)) : NULL;
-    if (verify_batch && !verify_logits) die("out of memory");
-#endif
 
     FILE *mf = fopen(manifest_path, "rb");
     if (!mf) {
@@ -1025,22 +943,6 @@ int main(int argc, char **argv) {
             double logsum = 0.0;
             int greedy = -1;
             ds4_session *logit_session = session;
-#ifdef DS4_TEST_HOOKS
-            if (verify_batch) {
-                const int row = i % verify_batch;
-                if (!row) {
-                    const int rows = target.len - i < verify_batch ? target.len - i : verify_batch;
-                    if (ds4_session_copy_logits(session, verify_logits, n_vocab) != n_vocab ||
-                        ds4_test_ds41_verify_tokens(session, target.v + i, rows,
-                            verify_logits + n_vocab, err, sizeof(err))) {
-                        fprintf(stderr, "%s verify failed at token %d: %s\n", id, i, err);
-                        return 1;
-                    }
-                }
-                memcpy(logits, verify_logits + (size_t)row * n_vocab, (size_t)n_vocab * sizeof(float));
-                logit_session = NULL;
-            }
-#endif
             if (!local_logits(logit_session, logits, n_vocab, &logsum, &greedy)) {
                 fprintf(stderr,
                         "%s logits copy failed or returned a non-finite value "
@@ -1125,9 +1027,6 @@ int main(int argc, char **argv) {
                 }
             }
 
-#ifdef DS4_TEST_HOOKS
-            if (verify_batch) continue;
-#endif
             if (eval_with_companions(sessions, session_count, target.v[i], (unsigned)i,
                                      err, sizeof(err)) != 0) {
                 fprintf(stderr, "%s eval failed at target token %d: %s\n", id, i, err);
@@ -1227,9 +1126,6 @@ int main(int argc, char **argv) {
     fclose(out);
     fclose(mf);
     free(logits);
-#ifdef DS4_TEST_HOOKS
-    free(verify_logits);
-#endif
     for (int i = 0; i < session_count; i++) {
         ds4_session_free(sessions[i]);
         ds4_tokens_free(&companion_prompt[i]);

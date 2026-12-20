@@ -4616,7 +4616,7 @@ static bool dist_kv_layer_tensor_bytes(
         uint32_t n_index_comp,
         uint64_t *out) {
     if (!layout || !out) return false;
-    if (ds4_engine_is_glm_dsa(engine)) {
+    if (false) {
         return ds4_engine_glm_layer_payload_bytes(engine,
                                                   layer,
                                                   layout->raw_live,
@@ -4679,10 +4679,11 @@ static bool dist_kv_layout_matches(
 }
 
 static bool dist_kv_raw_live_valid(ds4_engine *engine, const ds4_dist_kv_layout *layout) {
+    (void)engine;
     if (!layout || layout->raw_window == 0 || layout->raw_cap == 0) return false;
     const uint32_t max_live =
         layout->token_count < layout->raw_window ? layout->token_count : layout->raw_window;
-    if (ds4_engine_is_glm_dsa(engine)) {
+    if (false) {
         return layout->raw_live <= max_live &&
                layout->raw_live <= layout->raw_cap;
     }

@@ -1,6 +1,5 @@
 #include "ds4.h"
 #include "ds4_distributed.h"
-#include "ds4_gpu_args.h"
 #include "ds4_tp.h"
 #include "ds4_help.h"
 #include "ds4_prompt_prefix.h"
@@ -27,6 +26,14 @@
 #include <stdarg.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
+
+/* sf: the child identity comes from the Makefile's SF_DEFS block.  Guard it
+ * before the first use below, so a stray `cc ds4_cli.c` reports this instead
+ * of a syntax error on the first macro that stayed unexpanded. */
+#if !defined(SF_DEFAULT_MODEL) || !defined(SF_HOME)
+#error "build through the Makefile"
+#endif
 
 static bool cli_env_flag_enabled(const char *name, bool defval) {
     const char *v = getenv(name);
@@ -77,17 +84,8 @@ typedef struct {
     int dump_logprobs_top_k;
     int decode_consistency_tokens;
     const char *perplexity_file_path;
-    const char *imatrix_dataset_path;
-    const char *imatrix_output_path;
-    int imatrix_max_prompts;
-    int imatrix_max_tokens;
-    int imatrix_min_expert_samples;
     ds4_think_mode think_mode;
-    bool head_test;
     bool first_token_test;
-    bool metal_graph_test;
-    bool metal_graph_full_test;
-    bool metal_graph_prompt_test;
 } cli_generation_options;
 
 typedef struct {
@@ -96,10 +94,6 @@ typedef struct {
     cli_generation_options gen;
     char *prompt_owned;
     bool inspect;
-    /* CLI flag wiring: raw argv values for --gpu-vram and --gpu-devices.
-     * Resolved post-parse via parse_gpu_vram_arg(). */
-    const char *gpu_vram_arg;
-    const char *gpu_devices_arg;
 } cli_config;
 
 static volatile sig_atomic_t cli_interrupted;
@@ -217,28 +211,17 @@ static float parse_float_range(const char *s, const char *opt, float min, float 
 
 static ds4_backend parse_backend(const char *s) {
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
-#ifdef DS4_ROCM_BUILD
-    if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
-#else
-    if (!strcmp(s, "cuda")) return DS4_BACKEND_CUDA;
-#endif
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4: invalid backend: %s\n", s);
-#ifdef DS4_ROCM_BUILD
-    fprintf(stderr, "ds4: valid backends are: metal, rocm, cpu\n");
-#else
-    fprintf(stderr, "ds4: valid backends are: metal, cuda, cpu\n");
-#endif
+    fprintf(stderr, "ds4: valid backends are: metal, cpu\n");
     exit(2);
 }
 
 static ds4_backend default_backend(void) {
 #ifdef DS4_NO_GPU
     return DS4_BACKEND_CPU;
-#elif defined(__APPLE__)
-    return DS4_BACKEND_METAL;
 #else
-    return DS4_BACKEND_CUDA;
+    return DS4_BACKEND_METAL;
 #endif
 }
 
@@ -415,9 +398,8 @@ static void token_printer_write_char(token_printer *p, char c) {
 }
 
 static void token_printer_process(token_printer *p, const char *text, size_t len, bool finish) {
-    const bool mistral = ds4_engine_is_mistral5(p->engine);
-    const char *think_open = mistral ? "[THINK]" : "<think>";
-    const char *think_close = mistral ? "[/THINK]" : "</think>";
+    const char *think_open = "[THINK]";
+    const char *think_close = "[/THINK]";
     size_t total = p->pending_len + len;
     char *buf = malloc(total ? total : 1);
     if (!buf) return;
@@ -509,12 +491,11 @@ static void build_chat_prefix(ds4_engine *engine,
                               const cli_generation_options *gen,
                               ds4_tokens *out) {
     const ds4_think_mode mode = cli_effective_think_mode(gen);
-    const bool mistral = ds4_engine_is_mistral5(engine);
     ds4_chat_begin(engine, out);
-    if (!mistral) ds4_chat_append_think_prefix(engine, out, mode);
+    if (!true) ds4_chat_append_think_prefix(engine, out, mode);
     if (gen->system && gen->system[0])
         ds4_chat_append_message(engine, out, "system", gen->system);
-    if (mistral) ds4_chat_append_think_prefix(engine, out, mode);
+    if (true) ds4_chat_append_think_prefix(engine, out, mode);
     ds4_prompt_prefix_append(engine, out, &gen->prefix);
 }
 
@@ -546,7 +527,7 @@ static void cli_apply_model_sampling_defaults(
         cli_generation_options *gen) {
     if (!engine || !gen) return;
     ds4_apply_qwen4_sampling_defaults(engine, gen->think_mode, &gen->sampling);
-    if (!ds4_engine_is_glm_dsa(engine)) return;
+    if (!false) return;
 
     if (!gen->sampling.temperature_set) gen->sampling.temperature = 1.0f;
     if (!gen->sampling.top_p_set) gen->sampling.top_p = 0.95f;
@@ -1272,24 +1253,6 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     }
 
     int rc = 0;
-    if (cfg->gen.metal_graph_test) {
-        rc = ds4_engine_metal_graph_test(engine, &prompt);
-        ds4_vision_embedding_free(&image_span.embedding);
-        ds4_tokens_free(&prompt);
-        return rc;
-    }
-    if (cfg->gen.metal_graph_full_test) {
-        rc = ds4_engine_metal_graph_full_test(engine, &prompt);
-        ds4_vision_embedding_free(&image_span.embedding);
-        ds4_tokens_free(&prompt);
-        return rc;
-    }
-    if (cfg->gen.metal_graph_prompt_test) {
-        rc = ds4_engine_metal_graph_prompt_test(engine, &prompt, cfg->gen.ctx_size);
-        ds4_vision_embedding_free(&image_span.embedding);
-        ds4_tokens_free(&prompt);
-        return rc;
-    }
     if (cfg->gen.dump_logits_path) {
         rc = run_logits_dump(engine, cfg, &prompt);
         ds4_vision_embedding_free(&image_span.embedding);
@@ -1310,12 +1273,8 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     }
 
     const bool diagnostic = cfg->gen.dump_tokens ||
-                            cfg->gen.head_test ||
                             cfg->gen.first_token_test;
-    if (cfg->gen.head_test) {
-        rc = ds4_engine_head_test(engine, &prompt);
-    }
-    if (rc == 0 && cfg->gen.first_token_test) {
+    if (cfg->gen.first_token_test) {
         rc = ds4_engine_first_token_test(engine, &prompt);
     }
     if (cfg->gen.dump_tokens) {
@@ -1382,23 +1341,14 @@ static char *trim_inplace(char *s) {
 static void print_repl_help(void) {
     puts("Commands:");
     puts("  /help          Show this help.");
-    puts("  /think [N]     Use normal thinking, or V4.1 effort 0..100 (0 disables thinking).");
-    puts("  /think-max     Use maximum thinking (V4.1: 100; V4: requires ctx >= 393216).");
+    puts("  /think         Use normal thinking (high reasoning effort).");
+    puts("  /think-max     Use maximum reasoning effort.");
     puts("  /nothink       Disable thinking mode.");
     puts("  /ctx N         Set context size for following prompts.");
-    puts("  /power N       Set GPU duty cycle percentage, 1..100.");
     puts("  /steer F       Set FFN steering for subsequent tokens; no value shows it.");
     puts("  /read FILE     Submit a text file, PNG, or JPEG.");
     puts("  /quit, /exit   Leave the prompt.");
     puts("  Ctrl+C         Stop generation and return to the prompt.");
-}
-
-static bool parse_power_percent(const char *arg, int *out) {
-    char *end = NULL;
-    long v = strtol(arg, &end, 10);
-    if (!arg[0] || *end != '\0' || v < 1 || v > 100) return false;
-    *out = (int)v;
-    return true;
 }
 
 static bool parse_steering_level(const char *arg, float *out) {
@@ -1416,7 +1366,12 @@ static bool parse_steering_level(const char *arg, float *out) {
 static void history_file_path(char *buf, size_t len) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = ".";
-    snprintf(buf, len, "%s/.ds4_history", home);
+    char sf_root[PATH_MAX];
+    snprintf(sf_root, sizeof(sf_root), "%s/.sf", home);
+    (void)mkdir(sf_root, 0700);
+    snprintf(sf_root, sizeof(sf_root), "%s/" SF_HOME, home); /* sf: per-child home. */
+    (void)mkdir(sf_root, 0700);
+    snprintf(buf, len, "%s/history", sf_root);
 }
 
 typedef struct {
@@ -1495,7 +1450,7 @@ static bool repl_chat_apply_think_prefix(ds4_engine *engine,
                                          ds4_think_mode mode) {
     ds4_tokens prefix = {0};
     repl_chat_build_think_prefix(engine, mode, &prefix);
-    if (ds4_engine_is_deepseek41(engine) && chat->initial_system_text && !prefix.len)
+    if (false)
         ds4_chat_append_message(engine, &prefix, "system", "");
 
     bool same = chat->think_prefix_tokens == prefix.len;
@@ -1542,12 +1497,11 @@ static int repl_chat_init(ds4_engine *engine, repl_chat *chat, const cli_config 
     memset(chat, 0, sizeof(*chat));
     chat->initial_system_text = cfg->gen.system && cfg->gen.system[0];
     ds4_chat_begin(engine, &chat->transcript);
-    const bool mistral = ds4_engine_is_mistral5(engine);
-    if (mistral && chat->initial_system_text)
+    if (chat->initial_system_text)
         ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
     chat->think_prefix_pos = chat->transcript.len;
     repl_chat_apply_think_prefix(engine, chat, cli_effective_think_mode(&cfg->gen));
-    if (!mistral && chat->initial_system_text) {
+    if (false) {
         ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
     }
     ds4_prompt_prefix_append(engine, &chat->transcript, &cfg->gen.prefix);
@@ -1600,10 +1554,6 @@ static int repl_chat_set_ctx(ds4_engine *engine, repl_chat *chat, int ctx_size) 
     chat->session = NULL;
     chat->ctx_size = 0;
     return repl_chat_create_session(engine, chat, ctx_size);
-}
-
-static bool repl_chat_assistant_turn_uses_eos(ds4_engine *engine) {
-    return !ds4_engine_is_glm_dsa(engine);
 }
 
 /* Run one interactive turn.  The transcript is tentatively extended with user
@@ -1795,7 +1745,7 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         chat->transcript.len = rollback_len;
         repl_chat_trim_images(chat, rollback_images);
         ds4_session_invalidate(chat->session);
-    } else if (repl_chat_assistant_turn_uses_eos(engine)) {
+    } else if (true) {
         ds4_tokens_push(&chat->transcript, ds4_token_eos(engine));
     }
 
@@ -1874,9 +1824,8 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
                    (cmd[6] == '\0' || isspace((unsigned char)cmd[6]))) {
             const char *arg = trim_inplace(cmd + 6);
             ds4_think_mode mode = DS4_THINK_HIGH;
-            if (arg[0] && (!ds4_engine_is_deepseek41(engine) ||
-                           !ds4_think_mode_parse_level(arg, &mode))) {
-                fprintf(stderr, "ds4: /think N requires V4.1 and a level from 0 to 100\n");
+            if (arg[0]) {
+                fprintf(stderr, "ds4: /think takes no argument\n");
             } else if (repl_chat_apply_think_prefix(engine, &chat, mode)) {
                 cfg->gen.think_mode = mode;
                 cli_apply_model_sampling_defaults(engine, &cfg->gen);
@@ -1897,21 +1846,6 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
                 cfg->gen.think_mode = DS4_THINK_NONE;
                 cli_apply_model_sampling_defaults(engine, &cfg->gen);
                 puts("Thinking mode: none.");
-            }
-        } else if (!strncmp(cmd, "/power", 6) && (cmd[6] == '\0' || isspace((unsigned char)cmd[6]))) {
-            char *arg = trim_inplace(cmd + 6);
-            if (!arg[0]) {
-                printf("Power: %d%%.\n", ds4_session_power(chat.session));
-            } else {
-                int power = 0;
-                if (!parse_power_percent(arg, &power)) {
-                    fprintf(stderr, "ds4: /power must be between 1 and 100\n");
-                } else if (ds4_session_set_power(chat.session, power) != 0) {
-                    fprintf(stderr, "ds4: failed to set /power\n");
-                } else {
-                    cfg->engine.power_percent = power;
-                    printf("Power: %d%%.\n", power);
-                }
             }
         } else if (!strncmp(cmd, "/steer", 6) &&
                    (cmd[6] == '\0' || isspace((unsigned char)cmd[6]))) {
@@ -2048,7 +1982,7 @@ static char *read_prompt_file(const char *path, bool fatal) {
 static cli_config parse_options(int argc, char **argv) {
     cli_config c = {
         .engine = {
-            .model_path = "ds4flash.gguf",
+            .model_path = SF_DEFAULT_MODEL, /* sf: child-specific default model. */
             .backend = default_backend(),
             .mtp_draft_tokens = 1,
             .mtp_margin = 3.0f,
@@ -2152,8 +2086,6 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.image_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp")) {
             c.engine.glm_mtp = true;
-        } else if (!strcmp(arg, "--mtp-model")) {
-            c.engine.mtp_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp-draft")) {
             c.engine.mtp_draft_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mtp-margin")) {
@@ -2161,16 +2093,6 @@ static cli_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--mtp-timing")) {
             c.engine.glm_mtp = true;
             c.engine.glm_mtp_timing = true;
-        } else if (!strcmp(arg, "--dspark")) {
-            c.engine.dspark = true;
-        } else if (!strcmp(arg, "--dspark-confidence")) {
-            c.engine.dspark = true;
-            c.engine.dspark_confidence_threshold =
-                parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.engine.dspark_confidence_threshold_set = true;
-        } else if (!strcmp(arg, "--dspark-strict")) {
-            c.engine.dspark = true;
-            c.engine.dspark_strict = true;
         } else if (!strcmp(arg, "--mtp-exact-sampling")) {
             c.engine.dspark_exact_sampling = true;
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
@@ -2196,12 +2118,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
-        } else if (!strcmp(arg, "--ngrams-in-ram")) {
-            c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
-        } else if (!strcmp(arg, "--ssd-streaming-cold")) {
-            c.engine.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
             uint32_t experts = 0;
             uint64_t bytes = 0;
@@ -2213,17 +2131,6 @@ static cli_config parse_options(int argc, char **argv) {
             }
             c.engine.ssd_streaming_cache_experts = experts;
             c.engine.ssd_streaming_cache_bytes = bytes;
-        } else if (!strcmp(arg, "--ssd-streaming-full-layers")) {
-            int v = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
-            c.engine.ssd_streaming_full_layers = (uint32_t)v;
-            c.engine.ssd_streaming_full_layers_set = true;
-        } else if (!strcmp(arg, "--ssd-streaming-preload-experts")) {
-            int v = parse_int(need_arg(&i, argc, argv, arg), arg);
-            if (v <= 0) {
-                fprintf(stderr, "ds4: --ssd-streaming-preload-experts must be positive\n");
-                exit(2);
-            }
-            c.engine.ssd_streaming_preload_experts = (uint32_t)v;
         } else if (!strcmp(arg, "--simulate-used-memory")) {
             if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                    &c.engine.simulate_used_memory_bytes)) {
@@ -2238,12 +2145,6 @@ static cli_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             c.engine.prefill_chunk = (uint32_t)v;
-        } else if (!strcmp(arg, "--power")) {
-            c.engine.power_percent = parse_int(need_arg(&i, argc, argv, arg), arg);
-            if (c.engine.power_percent < 1 || c.engine.power_percent > 100) {
-                fprintf(stderr, "ds4: --power must be between 1 and 100\n");
-                exit(2);
-            }
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--expert-profile")) {
@@ -2262,19 +2163,6 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--metal")) {
             c.engine.backend = DS4_BACKEND_METAL;
-#ifdef DS4_ROCM_BUILD
-        } else if (!strcmp(arg, "--rocm")) {
-            c.engine.backend = DS4_BACKEND_CUDA;
-#else
-        } else if (!strcmp(arg, "--cuda")) {
-            c.engine.backend = DS4_BACKEND_CUDA;
-#endif
-        } else if (!strcmp(arg, "--gpu-vram")) {
-            c.gpu_vram_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--gpu-devices")) {
-            c.gpu_devices_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--cuda-tensor-parallel")) {
-            c.engine.cuda_tensor_parallel = true;
         } else if (!strcmp(arg, "--dump-tokens")) {
             c.gen.dump_tokens = true;
         } else if (!strcmp(arg, "--dump-logits")) {
@@ -2287,23 +2175,6 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.decode_consistency_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--perplexity-file")) {
             c.gen.perplexity_file_path = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--imatrix-dataset")) {
-            c.gen.imatrix_dataset_path = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--imatrix-out")) {
-            c.gen.imatrix_output_path = need_arg(&i, argc, argv, arg);
-            c.engine.backend = DS4_BACKEND_METAL;
-        } else if (!strcmp(arg, "--imatrix-max-prompts")) {
-            c.gen.imatrix_max_prompts = parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--imatrix-max-tokens")) {
-            c.gen.imatrix_max_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--imatrix-min-expert-samples")) {
-            c.gen.imatrix_min_expert_samples =
-                parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--think-level")) {
-            if (!ds4_think_mode_parse_level(need_arg(&i, argc, argv, arg), &c.gen.think_mode)) {
-                fprintf(stderr, "ds4: --think-level requires an integer from 0 to 100\n");
-                exit(2);
-            }
         } else if (!strcmp(arg, "--think")) {
             c.gen.think_mode = DS4_THINK_HIGH;
         } else if (!strcmp(arg, "--think-low")) {
@@ -2312,31 +2183,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.think_mode = DS4_THINK_MAX;
         } else if (!strcmp(arg, "--nothink")) {
             c.gen.think_mode = DS4_THINK_NONE;
-        } else if (!strcmp(arg, "--head-test")) {
-            c.gen.head_test = true;
         } else if (!strcmp(arg, "--first-token-test")) {
             c.gen.first_token_test = true;
-        } else if (!strcmp(arg, "--metal-graph-test")) {
-            c.gen.metal_graph_test = true;
-#ifdef DS4_ROCM_BUILD
-            c.engine.backend = DS4_BACKEND_CUDA;
-#else
-            c.engine.backend = DS4_BACKEND_METAL;
-#endif
-        } else if (!strcmp(arg, "--metal-graph-full-test")) {
-            c.gen.metal_graph_full_test = true;
-#ifdef DS4_ROCM_BUILD
-            c.engine.backend = DS4_BACKEND_CUDA;
-#else
-            c.engine.backend = DS4_BACKEND_METAL;
-#endif
-        } else if (!strcmp(arg, "--metal-graph-prompt-test")) {
-            c.gen.metal_graph_prompt_test = true;
-#ifdef DS4_ROCM_BUILD
-            c.engine.backend = DS4_BACKEND_CUDA;
-#else
-            c.engine.backend = DS4_BACKEND_METAL;
-#endif
         } else if (!strcmp(arg, "--metal-graph-generate")) {
             fprintf(stderr, "ds4: --metal-graph-generate was removed; --metal is the graph path\n");
             exit(2);
@@ -2362,21 +2210,8 @@ static cli_config parse_options(int argc, char **argv) {
         fprintf(stderr, "ds4: --dir-steering-fade requires --dir-steering-file\n");
         exit(2);
     }
-    if (c.gen.inject && (c.gen.perplexity_file_path || c.gen.dump_tokens ||
-                         c.gen.imatrix_dataset_path)) {
+    if (c.gen.inject && (c.gen.perplexity_file_path || c.gen.dump_tokens)) {
         fprintf(stderr, "ds4: --inject requires a generation prompt\n");
-        exit(2);
-    }
-    if (c.gen.imatrix_output_path && !c.gen.imatrix_dataset_path) {
-        fprintf(stderr, "ds4: --imatrix-out requires --imatrix-dataset\n");
-        exit(2);
-    }
-    if (c.gen.imatrix_dataset_path && !c.gen.imatrix_output_path) {
-        fprintf(stderr, "ds4: --imatrix-dataset requires --imatrix-out\n");
-        exit(2);
-    }
-    if (c.gen.imatrix_min_expert_samples < 0) {
-        fprintf(stderr, "ds4: --imatrix-min-expert-samples must not be negative\n");
         exit(2);
     }
     if (c.gen.perplexity_file_path && c.gen.prompt) {
@@ -2454,60 +2289,15 @@ int main(int argc, char **argv) {
     }
     cfg.engine.inspect_only = cfg.inspect;
     cfg.engine.first_token_test = cfg.gen.first_token_test;
-    cfg.engine.metal_graph_test = cfg.gen.metal_graph_test;
     cfg.engine.context_size = cfg.gen.ctx_size;
     cfg.engine.placement_ctx_hint = cfg.gen.ctx_size;
     ds4_engine *engine = NULL;
-    if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
-        ds4_gpu_config gpu_cfg = {0};
-        bool skip_cuda = false;
-        char errbuf[256];
-        if (parse_gpu_vram_arg(cfg.gpu_vram_arg, cfg.gpu_devices_arg,
-                               &gpu_cfg, &skip_cuda,
-                               errbuf, sizeof(errbuf)) != 0) {
-            fprintf(stderr, "ds4: %s\n", errbuf);
-            ds4_dist_options_free(cfg.dist);
-            free(cfg.prompt_owned);
-            return 2;
-        }
-        cfg.engine.backend = skip_cuda ? DS4_BACKEND_CPU : DS4_BACKEND_CUDA;
-        if (skip_cuda) {
-            if (ds4_engine_open(&engine, &cfg.engine) != 0) {
-                ds4_dist_options_free(cfg.dist);
-                free(cfg.prompt_owned);
-                return 1;
-            }
-        } else {
-            const bool was_auto =
-                (cfg.gpu_vram_arg && !strcmp(cfg.gpu_vram_arg, "auto")) ||
-                (!cfg.gpu_vram_arg && cfg.gpu_devices_arg);
-            char layout[256];
-            if (format_gpu_layout_line(&gpu_cfg, was_auto,
-                                       layout, sizeof(layout)) > 0) {
-                fprintf(stdout, "%s\n", layout);
-                fflush(stdout);
-            }
-            if (ds4_engine_create_with_gpu_config(&engine, &cfg.engine,
-                                                   &gpu_cfg) != 0) {
-                ds4_dist_options_free(cfg.dist);
-                free(cfg.prompt_owned);
-                return 1;
-            }
-        }
-    } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
+    if (ds4_engine_open(&engine, &cfg.engine) != 0) {
         ds4_dist_options_free(cfg.dist);
         free(cfg.prompt_owned);
         return 1;
     }
-    if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 && !ds4_engine_is_deepseek41(engine)) {
-        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
-        ds4_engine_close(engine);
-        ds4_dist_options_free(cfg.dist);
-        ds4_prompt_prefix_free(&cfg.gen.prefix);
-        free(cfg.prompt_owned);
-        return 2;
-    }
-    if (!cfg.gen.system && !ds4_engine_is_qwen4_35b(engine)) cfg.gen.system = "You are a helpful assistant";
+    if (!cfg.gen.system) cfg.gen.system = "You are a helpful assistant";
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (cfg.engine.tp.role == DS4_TP_WORKER) {
         int rc = ds4_tp_worker_run(engine, &cfg.engine.tp);
@@ -2574,14 +2364,7 @@ int main(int argc, char **argv) {
     int rc = 0;
     if (cfg.inspect) {
         ds4_engine_summary(engine);
-    } else if (cfg.gen.imatrix_output_path) {
-        rc = ds4_engine_collect_imatrix(engine,
-                                        cfg.gen.imatrix_dataset_path,
-                                        cfg.gen.imatrix_output_path,
-                                        cfg.gen.ctx_size,
-                                        cfg.gen.imatrix_max_prompts,
-                                        cfg.gen.imatrix_max_tokens,
-                                        cfg.gen.imatrix_min_expert_samples);
+    /* sf-ablate(imatrix): imatrix collection ran the DeepSeek V4 graph; Mistral 5 has no collector. */
     } else if (cfg.gen.perplexity_file_path) {
         rc = run_perplexity_file(engine, &cfg);
     } else if (cfg.gen.prompt == NULL && cfg.gen.image_path == NULL) {

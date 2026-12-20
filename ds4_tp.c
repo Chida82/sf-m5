@@ -422,20 +422,16 @@ static int tp_tcp_exchange_io(ds4_tp *tp, ds4_tp_gate_header *header,
 static int tp_tcp_exchange(ds4_tp *tp, ds4_tp_gate_header *header,
                            ds4_tp_gate_header *peer_header,
                            const void *out, void *in, size_t bytes) {
-#ifdef __APPLE__
     /* Darwin sendmsg can block despite MSG_DONTWAIT. The data socket has
      * one exchange owner; restore its mode before blocking header I/O. */
     const int flags = fcntl(tp->data_fd, F_GETFL);
     if (flags < 0) return 0;
     const bool changed = !(flags & O_NONBLOCK);
     if (changed && fcntl(tp->data_fd, F_SETFL, flags | O_NONBLOCK) < 0) return 0;
-#endif
     const int ok = tp_tcp_exchange_io(tp, header, peer_header, out, in, bytes);
-#ifdef __APPLE__
     const int saved_errno = errno;
     if (changed && fcntl(tp->data_fd, F_SETFL, flags) < 0) return 0;
     errno = saved_errno;
-#endif
     return ok;
 }
 
@@ -617,8 +613,6 @@ int ds4_tp_parse_cli_arg(
         }
         opt->rdma_gid_index = (int)value;
         opt->rdma_gid_index_set = true;
-    } else if (!strcmp(arg, "--tensor-parallel-token-prefill")) {
-        opt->glm_token_prefill = true;
     } else if (!strcmp(arg, "--debug-hash")) {
         if (i + 1 >= argc) goto missing;
         opt->debug_hash = atoi(argv[++i]);
@@ -706,7 +700,7 @@ int ds4_tp_validate_engine_options(
     if (!ds4_tp_enabled(&opt->tp)) {
         if (opt->tp.requested || opt->tp.transport != DS4_TP_TRANSPORT_AUTO ||
             opt->tp.rdma_device || opt->tp.rdma_gid_index_set ||
-            opt->tp.glm_token_prefill || opt->tp.debug_hash != 0) {
+            opt->tp.debug_hash != 0) {
             tp_set_err(err, errlen,
                        "tensor-parallel options require --tensor-parallel and --role");
             return 0;
@@ -714,15 +708,8 @@ int ds4_tp_validate_engine_options(
         return 1;
     }
     bool supported_backend = opt->backend == DS4_BACKEND_METAL;
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
-    supported_backend |= opt->backend == DS4_BACKEND_CUDA;
-#endif
     if (!supported_backend) {
         tp_set_err(err, errlen, "network tensor parallelism requires Metal or supported CUDA models");
-        return 0;
-    }
-    if (opt->backend == DS4_BACKEND_CUDA && (opt->cuda_tensor_parallel || opt->ssd_streaming)) {
-        tp_set_err(err, errlen, "network CUDA TP requires one GPU per rank and resident expert shards");
         return 0;
     }
     if (opt->distributed.role != DS4_DISTRIBUTED_NONE) {
@@ -842,12 +829,8 @@ static int tp_gate_mask_fits(
 
 static int tp_rdma_load_api(ds4_tp_verbs_api *api) {
     if (api->handle) return 1;
-#ifdef __APPLE__
     void *h = dlopen("/usr/lib/librdma.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!h) h = dlopen("librdma.dylib", RTLD_NOW | RTLD_LOCAL);
-#else
-    void *h = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
-#endif
     if (!h) return 0;
 #define TP_SYM(field, name) \
     do { \
@@ -930,11 +913,7 @@ static int tp_rdma_linux_gid(ds4_tp *tp, struct ibv_context *ctx,
 #endif
 
 static enum ibv_qp_type tp_rdma_qp_type(void) {
-#ifdef __APPLE__
     return IBV_QPT_UC;
-#else
-    return IBV_QPT_RC;
-#endif
 }
 
 static int tp_rdma_open(ds4_tp *tp, char *err, size_t errlen) {
@@ -1288,11 +1267,7 @@ static int tp_rdma_register_and_exchange(ds4_tp *tp, char *err, size_t errlen) {
      * is only race-free where gate exchanges run on that same thread: CUDA
      * gates are synchronous on the encoding thread, Metal's run on a gate
      * thread (Metal also only uses UC queue pairs). */
-#ifdef __APPLE__
     mine.mailbox = 0;
-#else
-    mine.mailbox = mine.reliable && getenv("DS4_TP_DISABLE_RDMA_MAILBOX") == NULL;
-#endif
     if (!tp_send_frame(tp->control_fd, DS4_TP_FRAME_RDMA_INFO, &mine, sizeof(mine))) {
         tp_set_err(err, errlen, "tp rdma: info send failed");
         return 0;
@@ -3871,8 +3846,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                                                     (int)command.n_tokens,
                                                     (uint32_t)command.value,
                                                     err, sizeof(err));
-            if (ds4_engine_is_deepseek41(engine) &&
-                !ds4_tp_send_command_ack(tp, command.session_id, spec_rc ? -1 : 0))
+            if (false)
                 spec_rc = 1;
             if (spec_rc != 0) {
                 ds4_log(stderr, DS4_LOG_ERROR, "tp worker verify: %s", err);

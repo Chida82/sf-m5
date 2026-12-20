@@ -16,10 +16,10 @@
  * ds4_session_sync() reuse, extend, or rebuild the graph state.  Keep this
  * header narrow so HTTP/CLI code does not depend on tensor internals. */
 
+/* sf-ablate(cuda): DS4_BACKEND_CUDA (1) removed; the numbering is kept. */
 typedef enum {
-    DS4_BACKEND_METAL,
-    DS4_BACKEND_CUDA,
-    DS4_BACKEND_CPU,
+    DS4_BACKEND_METAL = 0,
+    DS4_BACKEND_CPU = 2,
 } ds4_backend;
 
 typedef enum {
@@ -137,13 +137,11 @@ typedef struct {
     const char *rdma_device;
     int rdma_gid_index;
     bool rdma_gid_index_set;
-    bool glm_token_prefill;
     int debug_hash;             /* cross-check hidden state every N tokens */
 } ds4_tp_options;
 
 typedef struct {
     const char *model_path;
-    const char *mtp_path;
     const char *vision_path;
     ds4_backend backend;
     int n_threads;
@@ -151,30 +149,19 @@ typedef struct {
     uint32_t prefill_chunk;
     int mtp_draft_tokens;
     float mtp_margin;
-    float dspark_confidence_threshold;
     const char *directional_steering_file;
     const char *expert_profile_path;
     float directional_steering_attn;
     float directional_steering_ffn;
-    int power_percent;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
-    uint32_t ssd_streaming_full_layers;
-    uint32_t ssd_streaming_preload_experts;
     uint64_t simulate_used_memory_bytes;
     bool warm_weights;
     bool quality;
     bool glm_mtp;
     bool glm_mtp_timing;
-    bool dspark;
-    bool dspark_strict;
     bool dspark_exact_sampling;
-    bool dspark_confidence_threshold_set;
-    bool cuda_tensor_parallel;
-    bool ngrams_in_ram;  /* Preload the original Qwen BF16 table into host memory. */
     bool ssd_streaming;
-    bool ssd_streaming_cold;
-    bool ssd_streaming_full_layers_set;
     bool inspect_only;
     /* Multi-GPU placement uses this to price per-layer KV storage. */
     int placement_ctx_hint;
@@ -183,7 +170,6 @@ typedef struct {
     /* Server batch mode serializes execution and can share prefill scratch. */
     bool share_session_prefill_workspace;
     bool first_token_test;
-    bool metal_graph_test;
     bool load_slice;
     uint32_t load_layer_start;
     uint32_t load_layer_end;
@@ -236,32 +222,11 @@ typedef struct {
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 
-/* Multi-GPU pipeline-parallel entry point (wave 2).
- *
- * Accepts an optional ds4_gpu_config (defined in ds4_gpu_mgpu.h) that
- * lets callers describe a multi-GPU placement target. Passing NULL is
- * back-compatible with ds4_engine_open and produces identical engine
- * state — bit-equivalent execution at runtime.
- *
- * When a non-NULL config is supplied AND the computed placement spans
- * more than one tier (either multiple GPUs or any CPU-spill), this
- * wave-2 implementation prints the layout and refuses to open: full
- * multi-tier execution wiring lands in a follow-up task
- * (mgpu-graph-session-execution). Callers receive a non-zero return
- * and a documented stderr notice. */
-/* ds4_gpu_config is declared in ds4_gpu_mgpu.h, which callers should
- * include separately. We forward-declare it here so this header can be
- * used as-is (callers passing NULL don't need the struct definition). */
-struct ds4_gpu_config;
-int ds4_engine_create_with_gpu_config(ds4_engine **out,
-                                       const ds4_engine_options *opt,
-                                       const struct ds4_gpu_config *gpu_cfg);
+/* sf-ablate(cuda): ds4_engine_create_with_gpu_config removed; Metal opens through ds4_engine_open. */
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
 int ds4_engine_vocab_size(ds4_engine *e);
 uint32_t ds4_engine_prefill_chunk(ds4_engine *e);
-int ds4_engine_power(ds4_engine *e);
-int ds4_engine_set_power(ds4_engine *e, int power_percent);
 const char *ds4_engine_model_name(ds4_engine *e);
 int ds4_engine_layer_count(ds4_engine *e);
 /* Decode gate schedule for the TP transport; see ds4_tp_identity. */
@@ -320,10 +285,7 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
  * Pro and later shapes must use nonzero ids. */
 int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
-bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
-bool ds4_engine_is_qwen4_35b(ds4_engine *e);
-bool ds4_engine_is_mistral5(ds4_engine *e);
 const char *ds4_engine_mistral5_model_id(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
 const char *ds4_mistral5_settings(ds4_think_mode mode);
@@ -339,7 +301,6 @@ uint32_t ds4_think_max_min_context(void);
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size);
 /* Uses the active model shape selected by ds4_engine_open(); call after opening
  * the GGUF so Flash/Pro dimensions are known. */
-ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size);
 ds4_context_memory ds4_context_memory_estimate_with_prefill(
         ds4_backend backend,
         int ctx_size,
@@ -358,13 +319,6 @@ int ds4_engine_generate_argmax(ds4_engine *e, const ds4_tokens *prompt,
                                void *emit_ud,
                                ds4_session_progress_fn progress,
                                void *progress_ud);
-int ds4_engine_collect_imatrix(ds4_engine *e,
-                               const char *dataset_path,
-                               const char *output_path,
-                               int ctx_size,
-                               int max_prompts,
-                               int max_tokens,
-                               int min_expert_samples);
 void ds4_engine_dump_tokens(ds4_engine *e, const ds4_tokens *tokens);
 int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp);
 int ds4_dump_chat_tokenization(const char *model_path,
@@ -373,14 +327,9 @@ int ds4_dump_chat_tokenization(const char *model_path,
                                ds4_think_mode think_mode,
                                int ctx_size,
                                FILE *fp);
-int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
-bool ds4_engine_is_deepseek41(ds4_engine *e);
 const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode);
 int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt);
-int ds4_engine_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt);
-int ds4_engine_metal_graph_full_test(ds4_engine *e, const ds4_tokens *prompt);
-int ds4_engine_metal_graph_prompt_test(ds4_engine *e, const ds4_tokens *prompt, int ctx_size);
 
 void ds4_tokens_push(ds4_tokens *tv, int token);
 void ds4_tokens_free(ds4_tokens *tv);
@@ -396,7 +345,6 @@ void ds4_encode_chat_prompt(
         const char *prompt,
         ds4_think_mode think_mode,
         ds4_tokens *out);
-void ds4_chat_append_max_effort_prefix(ds4_engine *e, ds4_tokens *tokens);
 void ds4_chat_append_think_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode mode);
 void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role, const char *content);
 void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode think_mode);
@@ -404,7 +352,6 @@ void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_thi
 char *ds4_token_text(ds4_engine *e, int token, size_t *len);
 int ds4_token_eos(ds4_engine *e);
 bool ds4_token_is_stop(ds4_engine *e, int token);
-bool ds4_token_is_thinking_control(ds4_engine *e, int token);
 bool ds4_token_is_stop_for_think_mode(ds4_engine *e,
                                       int token,
                                       ds4_think_mode mode);
@@ -423,13 +370,10 @@ void ds4_engine_tp_unbind(ds4_engine *e);
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size);
 void ds4_session_free(ds4_session *s);
-int ds4_session_power(ds4_session *s);
-int ds4_session_set_power(ds4_session *s, int power_percent);
 float ds4_session_directional_steering_ffn(ds4_session *s);
 /* Change steering for future evaluation without rebuilding the existing KV
  * state. Live changes are currently limited to non-distributed sessions. */
 int ds4_session_set_directional_steering_ffn(ds4_session *s, float scale);
-bool ds4_session_is_distributed(ds4_session *s);
 void ds4_session_set_progress(ds4_session *s, ds4_session_progress_fn fn, void *ud);
 /* UI-only progress. It may report fine-grained progress inside a prefill chunk;
  * callers must not treat it as a durable KV checkpoint boundary. */
@@ -542,8 +486,6 @@ int ds4_test_speculative_delta_sample(const float *target_logits,
                                       float *target_probs);
 int ds4_test_argmax_excluding_logits(const float *logits, uint32_t n_vocab,
                                      int excluded_id);
-uint64_t ds4_test_mixed_native_count(void);
-uint64_t ds4_test_ds41_batch_count(void);
 #endif
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k);
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out);
@@ -632,7 +574,6 @@ int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);
 int ds4_engine_routed_quant_bits(ds4_engine *e);
 bool ds4_engine_has_output_head(ds4_engine *e);
-bool ds4_engine_has_mtp(ds4_engine *e);
 int ds4_engine_mtp_draft_tokens(ds4_engine *e);
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e);
 const ds4_tokens *ds4_session_tokens(ds4_session *s);
@@ -680,9 +621,6 @@ int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);
 void ds4_session_snapshot_free(ds4_session_snapshot *snap);
 
-uint64_t ds4_session_layer_payload_bytes(ds4_session *s,
-                                         uint32_t layer_start,
-                                         uint32_t layer_end);
 int ds4_session_save_layer_payload(ds4_session *s, FILE *fp,
                                    uint32_t layer_start, uint32_t layer_end,
                                    char *err, size_t errlen);

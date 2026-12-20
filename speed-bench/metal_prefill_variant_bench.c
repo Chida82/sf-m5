@@ -389,7 +389,6 @@ int main(int argc, char **argv) {
         .backend = DS4_BACKEND_METAL,
         .context_size = cfg.ctx,
         .prefill_chunk = (uint32_t)cfg.prefill_chunk,
-        .power_percent = 100,
         .warm_weights = true,
     };
     ds4_engine *engine = NULL;

@@ -35,10 +35,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_host.h>
-#endif
 
 #define BENCH "session-concurrency-bench"
 
@@ -131,7 +129,6 @@ static double bytes_to_gib(uint64_t bytes) {
  * resident.  Sessions are freed between cells, so this stays the budget for
  * every cell of the sweep. */
 static uint64_t available_memory_bytes(void) {
-#if defined(__APPLE__)
     vm_size_t page = 0;
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -145,20 +142,6 @@ static uint64_t available_memory_bytes(void) {
                                  (uint64_t)vm.purgeable_count +
                                  (uint64_t)vm.external_page_count;
     return reclaimable * (uint64_t)page;
-#else
-    FILE *fp = fopen("/proc/meminfo", "r");
-    if (!fp) return 0;
-    char line[256];
-    uint64_t kib = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        if (sscanf(line, "MemAvailable: %llu kB",
-                   (unsigned long long *)&kib) == 1) {
-            break;
-        }
-    }
-    fclose(fp);
-    return kib * 1024ull;
-#endif
 }
 
 /* Sampled once, with the weights resident and no session yet alive.  Sampling

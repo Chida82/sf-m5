@@ -1,6 +1,5 @@
 #include "ds4.h"
 #include "ds4_distributed.h"
-#include "ds4_gpu_args.h"
 #include "ds4_help.h"
 #include "ds4_tp.h"
 
@@ -26,24 +25,16 @@
 
 /* CUDA builds resolve these weak symbols through libcudart; other builds
  * remain independent of CUDA headers and libraries. */
-#if defined(__GNUC__) && !defined(__APPLE__)
-#define DS4_BENCH_HAVE_CUDA_PROFILER 1
-extern int cudaProfilerStart(void) __attribute__((weak));
-extern int cudaProfilerStop(void) __attribute__((weak));
-#endif
 
 #define DS4_BENCH_DEFAULT_SNAPSHOT_MAX_BYTES (UINT64_C(1) << 30)
 
 typedef struct {
     const char *model_path;
-    const char *mtp_path;
     const char *prompt_path;
     const char *chat_prompt_path;
     const char *system;
     const char *csv_path;
     const char *expert_profile_path;
-    const char *gpu_vram_arg;
-    const char *gpu_devices_arg;
     ds4_backend backend;
     int threads;
     int ctx_start;
@@ -51,12 +42,9 @@ typedef struct {
     int ctx_alloc;
     int step_incr;
     int gen_tokens;
-    int power_percent;
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
-    uint32_t ssd_streaming_full_layers;
-    uint32_t ssd_streaming_preload_experts;
     uint64_t simulate_used_memory_bytes;
     double step_mul;
     const char *dump_frontier_logits_dir;
@@ -64,16 +52,9 @@ typedef struct {
     ds4_tp_options tp;
     bool warm_weights;
     bool quality;
-    bool ngrams_in_ram;
     bool ssd_streaming;
-    bool ssd_streaming_cold;
-    bool ssd_streaming_full_layers_set;
-    bool cuda_tensor_parallel;
     bool show_output;
     bool teacher_forced_decode;
-    bool dspark;
-    bool dspark_confidence_threshold_set;
-    float dspark_confidence_threshold;
 } bench_config;
 
 static double bench_now_sec(void) {
@@ -149,28 +130,17 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
 
 static ds4_backend parse_backend(const char *s, const char *opt) {
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
-#ifdef DS4_ROCM_BUILD
-    if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
-#else
-    if (!strcmp(s, "cuda")) return DS4_BACKEND_CUDA;
-#endif
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4-bench: invalid value for %s: %s\n", opt, s);
-#ifdef DS4_ROCM_BUILD
-    fprintf(stderr, "ds4-bench: valid backends are: metal, rocm, cpu\n");
-#else
-    fprintf(stderr, "ds4-bench: valid backends are: metal, cuda, cpu\n");
-#endif
+    fprintf(stderr, "ds4-bench: valid backends are: metal, cpu\n");
     exit(2);
 }
 
 static ds4_backend default_backend(void) {
 #ifdef DS4_NO_GPU
     return DS4_BACKEND_CPU;
-#elif defined(__APPLE__)
-    return DS4_BACKEND_METAL;
 #else
-    return DS4_BACKEND_CUDA;
+    return DS4_BACKEND_METAL;
 #endif
 }
 
@@ -215,7 +185,7 @@ static char *read_file(const char *path) {
 
 static bench_config parse_options(int argc, char **argv) {
     bench_config c = {
-        .model_path = "ds4flash.gguf",
+        .model_path = SF_DEFAULT_MODEL, /* sf: child-specific default model. */
         .system = "You are a helpful assistant.",
         .backend = default_backend(),
         .ctx_start = 2048,
@@ -269,19 +239,6 @@ static bench_config parse_options(int argc, char **argv) {
 
         if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.model_path = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--mtp-model")) {
-            c.mtp_path = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--dspark")) {
-            c.dspark = true;
-        } else if (!strcmp(arg, "--dspark-confidence")) {
-            const double v = parse_double_arg(need_arg(&i, argc, argv, arg), arg);
-            if (v < 0.0 || v > 1.0) {
-                fprintf(stderr, "ds4-bench: --dspark-confidence must be between 0 and 1\n");
-                exit(2);
-            }
-            c.dspark = true;
-            c.dspark_confidence_threshold = (float)v;
-            c.dspark_confidence_threshold_set = true;
         } else if (!strcmp(arg, "--prompt-file")) {
             c.prompt_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--chat-prompt-file")) {
@@ -312,29 +269,12 @@ static bench_config parse_options(int argc, char **argv) {
             c.backend = parse_backend(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--metal")) {
             c.backend = DS4_BACKEND_METAL;
-#ifdef DS4_ROCM_BUILD
-        } else if (!strcmp(arg, "--rocm")) {
-            c.backend = DS4_BACKEND_CUDA;
-#else
-        } else if (!strcmp(arg, "--cuda")) {
-            c.backend = DS4_BACKEND_CUDA;
-#endif
-        } else if (!strcmp(arg, "--gpu-vram")) {
-            c.gpu_vram_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--gpu-devices")) {
-            c.gpu_devices_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--cuda-tensor-parallel")) {
-            c.cuda_tensor_parallel = true;
         } else if (!strcmp(arg, "--cpu")) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
-        } else if (!strcmp(arg, "--ngrams-in-ram")) {
-            c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.ssd_streaming = true;
-        } else if (!strcmp(arg, "--ssd-streaming-cold")) {
-            c.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
             uint32_t experts = 0;
             uint64_t bytes = 0;
@@ -346,17 +286,6 @@ static bench_config parse_options(int argc, char **argv) {
             }
             c.ssd_streaming_cache_experts = experts;
             c.ssd_streaming_cache_bytes = bytes;
-        } else if (!strcmp(arg, "--ssd-streaming-full-layers")) {
-            int v = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
-            c.ssd_streaming_full_layers = (uint32_t)v;
-            c.ssd_streaming_full_layers_set = true;
-        } else if (!strcmp(arg, "--ssd-streaming-preload-experts")) {
-            int v = parse_int(need_arg(&i, argc, argv, arg), arg);
-            if (v <= 0) {
-                fprintf(stderr, "ds4-bench: --ssd-streaming-preload-experts must be positive\n");
-                exit(2);
-            }
-            c.ssd_streaming_preload_experts = (uint32_t)v;
         } else if (!strcmp(arg, "--simulate-used-memory")) {
             if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                    &c.simulate_used_memory_bytes)) {
@@ -366,12 +295,6 @@ static bench_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--prefill-chunk")) {
             c.prefill_chunk = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--power")) {
-            c.power_percent = parse_int(need_arg(&i, argc, argv, arg), arg);
-            if (c.power_percent < 1 || c.power_percent > 100) {
-                fprintf(stderr, "ds4-bench: --power must be between 1 and 100\n");
-                exit(2);
-            }
         } else if (!strcmp(arg, "--warm-weights")) {
             c.warm_weights = true;
         } else if (!strcmp(arg, "--show-output")) {
@@ -387,16 +310,6 @@ static bench_config parse_options(int argc, char **argv) {
 
     if (!!c.prompt_path == !!c.chat_prompt_path) {
         fprintf(stderr, "ds4-bench: specify exactly one of --prompt-file or --chat-prompt-file\n");
-        exit(2);
-    }
-    if (c.dspark && !c.mtp_path) {
-        fprintf(stderr, "ds4-bench: --dspark requires --mtp-model FILE\n");
-        exit(2);
-    }
-    if (c.dspark && c.teacher_forced_decode) {
-        fprintf(stderr,
-                "ds4-bench: --dspark cannot be combined with "
-                "--teacher-forced-decode\n");
         exit(2);
     }
     if (c.ctx_start > c.ctx_max) {
@@ -634,43 +547,18 @@ int main(int argc, char **argv) {
     int placement_ctx_hint = cfg.ctx_max;
     if (cfg.ctx_alloc > placement_ctx_hint) placement_ctx_hint = cfg.ctx_alloc;
 
-    ds4_gpu_config gpu_cfg = {0};
-    bool skip_cuda = false;
-    const bool have_gpu_config = cfg.gpu_vram_arg || cfg.gpu_devices_arg;
-    if (have_gpu_config) {
-        char gpu_err[256];
-        if (parse_gpu_vram_arg(cfg.gpu_vram_arg, cfg.gpu_devices_arg,
-                               &gpu_cfg, &skip_cuda,
-                               gpu_err, sizeof(gpu_err)) != 0) {
-            fprintf(stderr, "ds4-bench: %s\n", gpu_err);
-            return 2;
-        }
-        cfg.backend = skip_cuda ? DS4_BACKEND_CPU : DS4_BACKEND_CUDA;
-    }
-
     ds4_engine_options opt = {
         .model_path = cfg.model_path,
-        .mtp_path = cfg.mtp_path,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
         .context_size = cfg.ctx_alloc,
         .prefill_chunk = cfg.prefill_chunk,
         .ssd_streaming_cache_experts = cfg.ssd_streaming_cache_experts,
         .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
-        .ssd_streaming_full_layers = cfg.ssd_streaming_full_layers,
-        .ssd_streaming_preload_experts = cfg.ssd_streaming_preload_experts,
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
-        .power_percent = cfg.power_percent,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
-        .dspark = cfg.dspark,
-        .dspark_confidence_threshold = cfg.dspark_confidence_threshold,
-        .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,
-        .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
-        .ngrams_in_ram = cfg.ngrams_in_ram,
         .ssd_streaming = cfg.ssd_streaming,
-        .ssd_streaming_cold = cfg.ssd_streaming_cold,
-        .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
         .expert_profile_path = cfg.expert_profile_path,
         .distributed = cfg.dist,
         .tp = cfg.tp,
@@ -686,19 +574,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     ds4_engine *engine = NULL;
-    if (have_gpu_config && !skip_cuda) {
-        const bool was_auto =
-            (cfg.gpu_vram_arg && !strcmp(cfg.gpu_vram_arg, "auto")) ||
-            (!cfg.gpu_vram_arg && cfg.gpu_devices_arg);
-        char layout[256];
-        if (format_gpu_layout_line(&gpu_cfg, was_auto,
-                                   layout, sizeof(layout)) > 0) {
-            fprintf(stdout, "%s\n", layout);
-            fflush(stdout);
-        }
-        if (ds4_engine_create_with_gpu_config(
-                &engine, &opt, &gpu_cfg) != 0) return 1;
-    } else if (ds4_engine_open(&engine, &opt) != 0) {
+    if (ds4_engine_open(&engine, &opt) != 0) {
         return 1;
     }
     ds4_tp *tp_leader = NULL;
@@ -790,20 +666,7 @@ int main(int argc, char **argv) {
     const bool distributed =
         cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR ||
         cfg.tp.role == DS4_TP_LEADER;
-    const bool speculative = cfg.dspark && ds4_engine_mtp_draft_tokens(engine) > 1;
-    if (cfg.dspark && !speculative) {
-        fprintf(stderr, "ds4-bench: DSpark support model did not enable speculative decoding\n");
-        if (out != stdout) fclose(out);
-        ds4_session_free(session);
-        ds4_tokens_free(&prompt);
-        close_engine(engine, tp_leader);
-        return 1;
-    }
-    if (speculative) {
-        fprintf(stderr,
-                "ds4-bench: DSpark enabled with draft width %d; frontier restoration uses session snapshots\n",
-                ds4_engine_mtp_draft_tokens(engine));
-    }
+    /* sf-ablate(dspark): bench speculation needed a DSpark support GGUF; sf-m5 has none. */
     ds4_session_snapshot snap = {0};
     const uint64_t snapshot_max_bytes = bench_snapshot_max_bytes();
     bool warned_large_snapshot = false;
@@ -921,43 +784,11 @@ int main(int argc, char **argv) {
 #endif
             int toks[17];
             int ntok = 1;
-            if (speculative) {
-                const double spec_t0 = bench_now_sec();
-                ntok = ds4_session_eval_speculative_argmax(
-                    session, token, cfg.gen_tokens - gen_done, eos,
-                    toks, (int)(sizeof(toks) / sizeof(toks[0])),
-                    err, sizeof(err));
-                if (getenv("DS4_BENCH_SPEC_TRACE") && ntok > 0 && ntok < 17) {
-                    static double call_ms[17];
-                    static unsigned call_n[17];
-                    static unsigned calls_total;
-                    call_ms[ntok] += (bench_now_sec() - spec_t0) * 1e3;
-                    call_n[ntok]++;
-                    if (++calls_total % 32u == 0u) {
-                        fprintf(stderr, "ds4-bench: spec calls %u:", calls_total);
-                        for (int k = 1; k < 17; k++)
-                            if (call_n[k])
-                                fprintf(stderr, " %d-tok x%u avg %.1f ms", k, call_n[k], call_ms[k] / call_n[k]);
-                        fprintf(stderr, "\n");
-                    }
-                }
-                if (ntok < 0) {
-                    fprintf(stderr, "ds4-bench: DSpark decode at frontier %d failed: %s\n", frontier, err);
-                    rc = 1;
-                    break;
-                }
-                if (ntok == 0) {
-                    fprintf(stderr, "ds4-bench: DSpark decode at frontier %d accepted no tokens\n", frontier);
-                    rc = 1;
-                    break;
-                }
-            } else {
-                toks[0] = token;
-                if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
-                    fprintf(stderr, "ds4-bench: decode at frontier %d failed: %s\n", frontier, err);
-                    rc = 1;
-                    break;
-                }
+            toks[0] = token;
+            if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
+                fprintf(stderr, "ds4-bench: decode at frontier %d failed: %s\n", frontier, err);
+                rc = 1;
+                break;
             }
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
             if (cuda_profile_start >= 0 &&
@@ -970,7 +801,7 @@ int main(int argc, char **argv) {
             const double token_t1 = bench_now_sec();
             /* Diagnostic: DS4_BENCH_DECODE_LOGITS_HASH prints an FNV-1a hash of
              * every decode step's full logits, to compare arms bit for bit. */
-            if (!speculative && getenv("DS4_BENCH_DECODE_LOGITS_HASH")) {
+            if (getenv("DS4_BENCH_DECODE_LOGITS_HASH")) {
                 const int vocab = ds4_engine_vocab_size(engine);
                 float *lg = vocab > 0 ? malloc((size_t)vocab * sizeof(lg[0])) : NULL;
                 if (lg && ds4_session_copy_logits(session, lg, vocab) == vocab) {

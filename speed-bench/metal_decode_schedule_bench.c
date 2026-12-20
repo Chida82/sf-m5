@@ -375,7 +375,6 @@ int main(int argc, char **argv) {
         .model_path = cfg.model_path,
         .backend = DS4_BACKEND_METAL,
         .context_size = cfg.ctx,
-        .power_percent = 100,
         .ssd_streaming = cfg.ssd_streaming,
         .warm_weights = true,
     };

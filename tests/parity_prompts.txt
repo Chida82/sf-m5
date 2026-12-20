@@ -1,0 +1,14 @@
+# StarForge parity prompts. TAB-separated extra flags are optional.
+Explain what a Redis stream is in one paragraph.
+Write a C function that reverses a singly linked list. Only code.
+List the prime numbers below 50, comma separated.
+Translate to Italian: "The quick brown fox jumps over the lazy dog."
+Given the JSON {"a":1,"b":[1,2,3]} return the sum of all numbers. Answer with the number only.
+Scrivi tre righe su Palermo.
+What is the capital of Australia? One word.
+Summarize the plot of Hamlet in exactly two sentences.
+Write a haiku about compilers.	--mtp
+Describe a lighthouse at night in three sentences.	--mtp --mtp-draft 2
+# No steering prompt: on Mistral 5 Metal, --dir-steering-file is accepted but has
+# no effect, in upstream as in the child (the hooks live in the DeepSeek V4 graph).
+# Flash parity needs SF_PARITY_FLAGS=--ssd-streaming and the Flash GGUF as argument.
