@@ -30449,6 +30449,12 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, g->u_sh, m->map, m->size,
                     l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
         }
+        /* Commit every fourth layer at decode and verify, so the GPU runs
+         * while the CPU encodes the rest of the token (every 2: -0.3%,
+         * every 8: mixed, measured 2026-12-21). */
+        if (ok && in_cmd && !g->ssd_streaming && g->tp_world <= 1u && T <= 2u &&
+            (il + 1u) % 4u == 0 && il + 1u < g_ds4_m5.n_blocks)
+            ok = ds4_gpu_flush_commands() != 0;
     }
 
     m5_ssd_ahead_finish(g, ahead, 0); /* Also drain on a failed GPU command. */
