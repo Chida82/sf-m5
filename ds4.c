@@ -30678,9 +30678,16 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
         if (ok) {
             ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->mtp_xn, g->mtp_x, m->map, m->size,
                           w->m5_mtp_shared_head_norm->abs_offset, 1, E, 0, DS4_RMS_EPS);
-            ok = ok && m5_graph_dense_mm(g->mtp_logits, m, w->output, g->mtp_xn, 1);
+            /* An argmax-only draft scores the first half of the vocabulary:
+             * the verify row scores every id, and Tekken orders ids roughly by
+             * frequency (96% of accepted Italian drafts, 97% or more of
+             * English ones, fall below 131072). */
+            ds4_tensor head = *w->output;
+            const uint32_t hv = (argmax_out && !logits_out && V > 131072u) ? 131072u : V;
+            head.dim[1] = hv;
+            ok = ok && m5_graph_dense_mm(g->mtp_logits, m, &head, g->mtp_xn, 1);
             if (ok && argmax_out) {
-                ok = ds4_gpu_argmax_tensor(g->argmax_id, g->mtp_logits, V) != 0;
+                ok = ds4_gpu_argmax_tensor(g->argmax_id, g->mtp_logits, hv) != 0;
             }
         }
     }
