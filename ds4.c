@@ -26387,23 +26387,6 @@ static uint32_t session_raw_live_rows(const ds4_gpu_graph *g, uint32_t checkpoin
     return rows;
 }
 
-/* Return the exact engine-owned payload size, excluding the server's KVC file
- * header and observability text.  This is deliberately based on live row counts
- * rather than capacities so the disk cache scales with saved tokens, not with
- * the maximum context size used to allocate the graph. */
-static uint64_t session_payload_live_tensor_bytes(const ds4_gpu_graph *g, uint32_t checkpoint_len) {
-    uint64_t bytes = 0;
-    const uint32_t raw_live = session_raw_live_rows(g, checkpoint_len);
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        bytes += (uint64_t)raw_live * DS4_N_HEAD_DIM * sizeof(float);
-        continue;
-        bytes += (uint64_t)g->layer_n_comp[il] * DS4_N_HEAD_DIM * sizeof(float);
-        bytes += layer_attn_state_bytes(0);
-        bytes += layer_attn_state_bytes(0);
-    }
-    return bytes;
-}
-
 /* Accelerator tensors are copied through a fixed-size CPU buffer.  We do not mmap the
  * cache file and we do not allocate a second graph-sized blob just to serialize
  * it; both would be poor fits for this very large model. */
@@ -26580,33 +26563,6 @@ static void ds4_session_glm_cap_dense_cache(ds4_session *s) {
 
 static uint32_t ds4_model_normal_layer_count(void) {
     return (uint32_t)DS4_N_LAYER;
-}
-
-static uint32_t session_cpu_raw_live_rows(const ds4_session *s) {
-    if (!s || !s->checkpoint_valid) return 0;
-    uint32_t rows = ds4_default_raw_cap((uint32_t)s->ctx_size);
-    if (rows > (uint32_t)s->checkpoint.len) rows = (uint32_t)s->checkpoint.len;
-    return rows;
-}
-
-static uint64_t session_cpu_payload_live_tensor_bytes(const ds4_session *s) {
-    uint64_t bytes = 0;
-    const uint32_t raw_live = session_cpu_raw_live_rows(s);
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        const ds4_layer_cache *layer = &s->cpu_cache.layer[il];
-        bytes += (uint64_t)raw_live * DS4_N_HEAD_DIM * sizeof(float);
-        const uint32_t ratio = layer->compress_ratio;
-        if (ratio == 0) continue;
-        bytes += (uint64_t)layer->n_comp * DS4_N_HEAD_DIM * sizeof(float);
-        bytes += layer_attn_state_bytes(ratio);
-        bytes += layer_attn_state_bytes(ratio);
-        if (ratio == 4) {
-            bytes += (uint64_t)layer->n_index_comp * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
-            bytes += layer_index_state_bytes(ratio);
-            bytes += layer_index_state_bytes(ratio);
-        }
-    }
-    return bytes;
 }
 
 static void session_cpu_reset_cache(ds4_session *s) {
@@ -27121,30 +27077,19 @@ static void session_greedy_splitkv_reset(ds4_session *s) {
 #endif
 
 
+static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
+
+/* Exact size of what mistral5_session_save_payload writes: the in-memory
+ * snapshot is a buffer of this size. */
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
-    if (ds4_session_is_cpu(s)) {
-        uint64_t bytes = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
-        bytes += (uint64_t)s->checkpoint.len * sizeof(uint32_t);
-        bytes += (uint64_t)DS4_N_VOCAB * sizeof(float);
-        bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
-        bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
-        bytes += session_cpu_payload_live_tensor_bytes(s);
-        return bytes;
-    }
-#ifdef DS4_NO_GPU
-    return 0;
-#else
-    const ds4_gpu_graph *g = &s->graph;
+    /* sf-ablate(session): DeepSeek payload sizing removed; this child writes only the Mistral 5 payload */
     uint64_t bytes = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
     bytes += (uint64_t)s->checkpoint.len * sizeof(uint32_t);
     bytes += (uint64_t)DS4_N_VOCAB * sizeof(float);
-    bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
-    bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
-    bytes += session_payload_live_tensor_bytes(g, (uint32_t)s->checkpoint.len);
+    bytes += mistral5_payload_tensor_bytes((uint32_t)s->checkpoint.len);
     return bytes;
-#endif
 }
 
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
