@@ -111,16 +111,14 @@ struct ds4_metal_args_m5_wr_read_rms {
     float    eps;
 };
 
-kernel void kernel_m5_wr_read_rms(
+static inline void m5_wr_read_rms_body(
         constant ds4_metal_args_m5_wr_read_rms & args,
-        device const float *R,           /* [T][n_wr][E] */
-        device const float *read_logits, /* [n_wr] */
-        device const float *norm_w,      /* [E] */
-        device float       *out,         /* [T][E] */
-        uint tgpig [[threadgroup_position_in_grid]],
-        uint tid   [[thread_index_in_threadgroup]],
-        uint tg_sz [[threads_per_threadgroup]]) {
-    const uint t = tgpig;
+        device const float *R,
+        device const float *read_logits,
+        device const float *norm_w,
+        device float       *out,
+        threadgroup float  *smem,
+        uint t, uint tid, uint tg_sz) {
     if (t >= args.n_tokens) return;
 
     const uint E = args.n_embd;
@@ -131,6 +129,31 @@ kernel void kernel_m5_wr_read_rms(
     float w[8];
     for (uint k = 0; k < WR; k++) w[k] = m5_sigmoid(read_logits[k]);
 
+    /* Nano shape: every load is issued before any store and the values stay
+     * in registers across the reduction. The generic loop stores ot[d]
+     * between loads that may alias it, so each step waited on memory. Same
+     * arithmetic in the same order, then the same reduction. */
+    if (E == 3072u && WR == 3u && tg_sz == 256u) {
+        float a[12];
+        float partial = 0.0f;
+        for (uint j = 0; j < 12u; j++) {
+            const uint d = tid + 256u * j;
+            float acc = 0.0f;
+            for (uint k = 0; k < 3u; k++) acc += w[k] * Rt[(uint64_t)k * E + d];
+            a[j] = acc;
+            partial += acc * acc;
+        }
+        smem[tid] = partial;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 128u; stride > 0; stride >>= 1) {
+            if (tid < stride) smem[tid] += smem[tid + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float inv = rsqrt(smem[0] / (float)E + args.eps);
+        for (uint j = 0; j < 12u; j++) ot[tid + 256u * j] = a[j] * inv * norm_w[tid + 256u * j];
+        return;
+    }
+
     float partial = 0.0f;
     for (uint d = tid; d < E; d += tg_sz) {
         float acc = 0.0f;
@@ -139,7 +162,6 @@ kernel void kernel_m5_wr_read_rms(
         partial += acc * acc;
     }
 
-    threadgroup float smem[256];
     smem[tid] = partial;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = tg_sz >> 1; stride > 0; stride >>= 1) {
@@ -151,6 +173,19 @@ kernel void kernel_m5_wr_read_rms(
     for (uint d = tid; d < E; d += tg_sz) {
         ot[d] = ot[d] * inv * norm_w[d];
     }
+}
+
+kernel void kernel_m5_wr_read_rms(
+        constant ds4_metal_args_m5_wr_read_rms & args,
+        device const float *R,           /* [T][n_wr][E] */
+        device const float *read_logits, /* [n_wr] */
+        device const float *norm_w,      /* [E] */
+        device float       *out,         /* [T][E] */
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tg_sz [[threads_per_threadgroup]]) {
+    threadgroup float smem[256];
+    m5_wr_read_rms_body(args, R, read_logits, norm_w, out, smem, tgpig, tid, tg_sz);
 }
 
 /* --- 3. Wide Residual Writer (with optional fused u0 + u1 add) ---------- */
