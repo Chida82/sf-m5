@@ -2253,6 +2253,97 @@ template [[host_name("kernel_mul_mv_f16_f32_4")]] kernel mul_mv_t_t_4 kernel_mul
 // BF16 weights widen exactly to the F32 kernel's values, walk and sums.
 template [[host_name("kernel_mul_mv_bf16_f32_4")]] kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<bfloat, bfloat4, float, float4>;
 
+// kernel_mul_mv_f32_f32_4 over a tile of TILE tokens: each lane keeps its
+// NR0 rows' weights in registers (at most MAXB blocks a lane) and walks the
+// tokens, so a row is read once per tile instead of once per token. Every
+// output keeps that kernel's arithmetic: the same lane-to-block walk, the
+// same four dot products per block in order, the same simd_sum, and the same
+// 32-lane final sum with zeros past the simdgroups that wrote. NT tokens
+// share one pair of barriers; the final sums are spread over simdgroups.
+template<short NR0, short MAXB, short NT, short TILE>
+kernel void kernel_mul_mv_f32_f32_4_tok(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NB  = 32;
+    constexpr short NF  = 16;
+    constexpr short NF4 = NF/4;
+
+    const int nb = args.ne00/NB;
+    const int r0 = tgpig.x*NR0;
+    const int t0 = tgpig.y*TILE;
+    const int t_end = min(t0 + TILE, args.ne11);
+
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+    const int ib0 = sgitg*NF + ix;
+
+    float4 w[MAXB][NR0][NF4];
+    FOR_UNROLL (short b = 0; b < MAXB; ++b) {
+        const int ib = ib0 + b*NSG*NF;
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const float4 * x4 = (device const float4 *) (src0 + (uint64_t)(r0 + row)*args.nb01) + (ib*NB + il*NF)/4;
+            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                if (ib < nb) w[b][row][i] = x4[i];
+                else w[b][row][i] = float4(0.0f);
+            }
+        }
+    }
+
+    threadgroup float * red = (threadgroup float *) shmem; // [NT*NR0][NW]
+    for (int tt = t0; tt < t_end; tt += NT) {
+        float sumf[NT][NR0];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            FOR_UNROLL (short row = 0; row < NR0; ++row) sumf[t][row] = 0.f;
+            if (tt + t < t_end) {
+                device const float4 * y4 = (device const float4 *) (src1 + (uint64_t)(tt + t)*args.nb11);
+                FOR_UNROLL (short b = 0; b < MAXB; ++b) {
+                    const int ib = ib0 + b*NSG*NF;
+                    if (ib < nb) {
+                        float4 yl4[NF4];
+                        FOR_UNROLL (short i = 0; i < NF4; ++i) yl4[i] = y4[(ib*NB + il*NF)/4 + i];
+                        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                            float sumq = 0.f;
+                            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                                sumq += dot(float4(w[b][row][i]), float4(yl4[i]));
+                            }
+                            sumf[t][row] += sumq;
+                        }
+                    }
+                }
+            }
+        }
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                const float s = simd_sum(sumf[t][row]);
+                if (tiisg == 0) red[(t*NR0 + row)*NW + sgitg] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short p = sgitg; p < NT*NR0; p += NSG) {
+            const float tot = simd_sum(tiisg < NSG ? red[p*NW + tiisg] : 0.0f);
+            const int tok = tt + p/NR0;
+            if (tiisg == 0 && tok < t_end) {
+                ((device float *) dst)[(uint64_t)tok*args.ne0 + r0 + p%NR0] = tot;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// One block a lane (Nano's 3072 inputs) and two (Flash's 5632) at the same
+// register budget; 8 tokens a reduction and 64 a threadgroup measured best.
+typedef decltype(kernel_mul_mv_f32_f32_4_tok<4, 1, 8, 64>) mul_mv_tok_t;
+template [[host_name("kernel_mul_mv_f32_f32_4_tok_r4b1")]] kernel mul_mv_tok_t kernel_mul_mv_f32_f32_4_tok<4, 1, 8, 64>;
+template [[host_name("kernel_mul_mv_f32_f32_4_tok_r2b2")]] kernel mul_mv_tok_t kernel_mul_mv_f32_f32_4_tok<2, 2, 8, 64>;
+
 // The same codes as F16 bit patterns, sign to bit 15 and exponent/mantissa
 // shifted under the F16 exponent: exactly the E4M3 value / 256, subnormals
 // included (both formats' subnormal steps differ by the same 2^8).

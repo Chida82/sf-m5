@@ -21944,6 +21944,42 @@ static int ds4_gpu_matmul_f32_impl(
             return 1;
         }
 
+        /* Many tokens through the same matvec: a threadgroup keeps its rows'
+         * weights in registers and walks 64 tokens, reading each row once per
+         * tile instead of once per token. Every output keeps
+         * kernel_mul_mv_f32_f32_4's arithmetic (the Mistral 5 router at
+         * prefill: 6.4 -> 1.2 ms a layer on Nano, logits unchanged). */
+        {
+            const uint64_t nb = in_dim / 32u;
+            const ds4_gpu_mv_dispatch plain = ds4_gpu_make_plain_mv_dispatch(in_dim, 1);
+            const bool one_pass = nb <= (uint64_t)plain.nsg * 16u;
+            const bool two_pass = nb <= (uint64_t)plain.nsg * 32u;
+            const uint32_t rows = one_pass ? 4u : 2u, tile = 64u;
+            if (in_dim >= 32u && (in_dim % 32u) == 0 && two_pass && (out_dim % rows) == 0) {
+                /* In one pass the simdgroups past the last block only add
+                 * zeros to the final 32-lane sum: leave them out. */
+                const int16_t nsg = one_pass ? (int16_t)((nb + 15u) / 16u) : plain.nsg;
+                ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_f32_mv_args(in_dim, out_dim, n_tok);
+                mv_args.nr0 = (int32_t)rows;
+                id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
+                    one_pass ? "kernel_mul_mv_f32_f32_4_tok_r4b1" : "kernel_mul_mv_f32_f32_4_tok_r2b2", nsg);
+                if (!pipeline) return 0;
+                id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:pipeline];
+                [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+                [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+                [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+                [enc setThreadgroupMemoryLength:8u * rows * 32u * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(out_dim / rows),
+                                                      ((NSUInteger)n_tok + tile - 1u) / tile,
+                                                      1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return ds4_gpu_finish_command_buffer(cb, owned, "F32 token-tile matvec");
+            }
+        }
+
         /* Generic multi-row path (GLM prefill shapes: one grid row per
          * token through the plain matvec pipeline). */
         {

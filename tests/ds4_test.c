@@ -888,6 +888,68 @@ static void test_fill_q8_0_weights(uint8_t *weights,
     }
 }
 
+/* The token-tile F32 matvec (Mistral 5 router at prefill) must give every
+ * token the bytes the one-token matvec gives it: Nano's width (one block a
+ * lane) and Flash's (two), 77 tokens so a second tile is partial. */
+static void test_metal_f32_token_tile_matvec_exact(void) {
+    static const uint32_t widths[] = {3072, 5632};
+    const uint32_t out_dim = 512, n_tok = 77;
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        const uint32_t in_dim = widths[wi];
+        const uint64_t weight_bytes = (uint64_t)in_dim * out_dim * sizeof(float);
+        const uint64_t weight_alloc = test_round_up_u64(weight_bytes, (uint64_t)getpagesize());
+        void *weights_raw = NULL;
+        TEST_ASSERT(posix_memalign(&weights_raw, (size_t)getpagesize(), (size_t)weight_alloc) == 0);
+        if (!weights_raw) return;
+        float *w = weights_raw;
+        float *x_host = malloc((size_t)n_tok * in_dim * sizeof(float));
+        float *batch = malloc((size_t)n_tok * out_dim * sizeof(float));
+        float *single = malloc((size_t)out_dim * sizeof(float));
+        ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)n_tok * in_dim * sizeof(float));
+        ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((uint64_t)n_tok * out_dim * sizeof(float));
+        ds4_gpu_tensor *out1 = ds4_gpu_tensor_alloc((uint64_t)out_dim * sizeof(float));
+        TEST_ASSERT(x_host && batch && single && x && out && out1);
+        if (x_host && batch && single && x && out && out1) {
+            /* Values of mixed magnitude, so a changed summation order shows. */
+            uint32_t s = 12345u + in_dim;
+            for (uint64_t i = 0; i < (uint64_t)in_dim * out_dim; i++) {
+                s = s * 1664525u + 1013904223u;
+                w[i] = (float)((int32_t)(s >> 8) - (1 << 23)) / (float)(1u << (14 + (s & 7u)));
+            }
+            for (uint64_t i = 0; i < (uint64_t)n_tok * in_dim; i++) {
+                s = s * 1664525u + 1013904223u;
+                x_host[i] = (float)((int32_t)(s >> 8) - (1 << 23)) / (float)(1u << (12 + (s & 15u)));
+            }
+            TEST_ASSERT(ds4_gpu_tensor_write(x, 0, x_host, (uint64_t)n_tok * in_dim * sizeof(float)) != 0);
+            TEST_ASSERT(ds4_gpu_set_model_map(weights_raw, weight_alloc) != 0);
+            ds4_gpu_set_quality(false);
+            TEST_ASSERT(ds4_gpu_matmul_f32_tensor(out, weights_raw, weight_alloc, 0,
+                                                  in_dim, out_dim, x, n_tok) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(out, 0, batch, (uint64_t)n_tok * out_dim * sizeof(float)) != 0);
+            uint32_t differing = 0;
+            for (uint32_t t = 0; t < n_tok; t++) {
+                ds4_gpu_tensor *xt = ds4_gpu_tensor_view(x, (uint64_t)t * in_dim * sizeof(float),
+                                                         (uint64_t)in_dim * sizeof(float));
+                TEST_ASSERT(xt != NULL);
+                if (!xt) break;
+                TEST_ASSERT(ds4_gpu_matmul_f32_tensor(out1, weights_raw, weight_alloc, 0,
+                                                      in_dim, out_dim, xt, 1) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(out1, 0, single, (uint64_t)out_dim * sizeof(float)) != 0);
+                if (memcmp(single, batch + (size_t)t * out_dim, (size_t)out_dim * sizeof(float)) != 0) differing++;
+                ds4_gpu_tensor_free(xt);
+            }
+            TEST_ASSERT(differing == 0);
+        }
+        ds4_gpu_tensor_free(x);
+        ds4_gpu_tensor_free(out);
+        ds4_gpu_tensor_free(out1);
+        free(x_host);
+        free(batch);
+        free(single);
+        free(weights_raw);
+    }
+}
+
 static void test_metal_f16_matvec_fast_nr0_4(void) {
     /*
      * This is the short regression for the long-context repetition failure.
@@ -5246,6 +5308,7 @@ static void test_metal_router_weights_batch_exact(void) {
 }
 
 static void test_metal_kernel_group(void) {
+    test_metal_f32_token_tile_matvec_exact();
     test_metal_f16_matvec_fast_nr0_4();
     test_metal_f16_prefill_matmul();
     test_metal_q8_0_prefill_matmul();
