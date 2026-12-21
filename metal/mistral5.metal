@@ -188,6 +188,25 @@ kernel void kernel_m5_wr_read_rms(
     m5_wr_read_rms_body(args, R, read_logits, norm_w, out, smem, tgpig, tid, tg_sz);
 }
 
+/* Two reads of the same residual with their own mix and norm weights, one
+ * launch: grid row y picks the pair. Each output is the single kernel's. */
+kernel void kernel_m5_wr_read_rms2(
+        constant ds4_metal_args_m5_wr_read_rms & args,
+        device const float *R,
+        device const float *read0,
+        device const float *norm0,
+        device float       *out0,
+        device const float *read1,
+        device const float *norm1,
+        device float       *out1,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint tid    [[thread_index_in_threadgroup]],
+        uint2 tg_sz [[threads_per_threadgroup]]) {
+    threadgroup float smem[256];
+    if (tgpig.y == 0u) m5_wr_read_rms_body(args, R, read0, norm0, out0, smem, tgpig.x, tid, tg_sz.x);
+    else m5_wr_read_rms_body(args, R, read1, norm1, out1, smem, tgpig.x, tid, tg_sz.x);
+}
+
 /* --- 3. Wide Residual Writer (with optional fused u0 + u1 add) ---------- */
 
 struct ds4_metal_args_m5_wr_write {

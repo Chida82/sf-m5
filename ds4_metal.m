@@ -43523,6 +43523,7 @@ enum {
     M5_K_VIS_ROTATE,
     M5_K_VIS_ATTEND,
     M5_K_CONV1D_SILU3,
+    M5_K_WR_READ_RMS2,
     M5_K_COUNT
 };
 
@@ -43555,6 +43556,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_vis_rotate",
     "kernel_m5_vis_attend",
     "kernel_m5_conv1d_silu3",
+    "kernel_m5_wr_read_rms2",
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
@@ -43628,6 +43630,28 @@ int ds4_gpu_m5_embed_replicate_tensor(
     }
     return m5_dispatch(M5_K_EMBED, &args, sizeof(args), b, 3,
                        MTLSizeMake((n_embd + 255u) / 256u, n_tokens, 1), MTLSizeMake(256, 1, 1));
+}
+
+int ds4_gpu_m5_wr_read_rms2_tensor(
+        ds4_gpu_tensor *out0, ds4_gpu_tensor *out1, const ds4_gpu_tensor *R,
+        const void *model_map, uint64_t model_size,
+        uint64_t read0_offset, uint64_t norm0_offset, uint64_t read1_offset, uint64_t norm1_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float eps) {
+    struct { uint32_t n_tokens, n_embd, n_wr; float eps; } args = { n_tokens, n_embd, n_wr, eps };
+    qwen4_bind b[7];
+    const uint64_t ob = (uint64_t)n_tokens * n_embd * sizeof(float);
+    if (n_tokens == 0 || n_embd < 256u || n_wr == 0 ||
+        !qwen4_bind_tensor(&b[0], R, (uint64_t)n_tokens * n_wr * n_embd * sizeof(float), "m5 R") ||
+        !qwen4_bind_weight(&b[1], model_map, model_size, read0_offset, (uint64_t)n_wr * sizeof(float), "m5 wr_read") ||
+        !qwen4_bind_weight(&b[2], model_map, model_size, norm0_offset, (uint64_t)n_embd * sizeof(float), "m5 norm") ||
+        !qwen4_bind_tensor(&b[3], out0, ob, "m5 wr_read out") ||
+        !qwen4_bind_weight(&b[4], model_map, model_size, read1_offset, (uint64_t)n_wr * sizeof(float), "m5 wr_read") ||
+        !qwen4_bind_weight(&b[5], model_map, model_size, norm1_offset, (uint64_t)n_embd * sizeof(float), "m5 norm") ||
+        !qwen4_bind_tensor(&b[6], out1, ob, "m5 wr_read out")) {
+        return 0;
+    }
+    return m5_dispatch(M5_K_WR_READ_RMS2, &args, sizeof(args), b, 7,
+                       MTLSizeMake(n_tokens, 2, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_m5_wr_read_rms_tensor(

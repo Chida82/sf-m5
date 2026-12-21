@@ -2168,6 +2168,11 @@ int ds4_gpu_m5_conv1d_silu3_tensor(
         ds4_gpu_tensor *const *out, ds4_gpu_tensor *const *hist, ds4_gpu_tensor *const *hist_snap_t0,
         const ds4_gpu_tensor *const *x, const void *model_map, uint64_t model_size,
         const uint64_t *cw_offset, const uint32_t *channels, uint32_t n_tokens, uint32_t conv_k);
+int ds4_gpu_m5_wr_read_rms2_tensor(
+        ds4_gpu_tensor *out0, ds4_gpu_tensor *out1, const ds4_gpu_tensor *R,
+        const void *model_map, uint64_t model_size,
+        uint64_t read0_offset, uint64_t norm0_offset, uint64_t read1_offset, uint64_t norm1_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float eps);
 int ds4_gpu_qwen4_q8_pair_tensor(
         ds4_gpu_tensor       *out0,
         ds4_gpu_tensor       *out1,

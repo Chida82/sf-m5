@@ -30238,9 +30238,19 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
          * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
          * eliminates the full R_in tensor copy AND allows --ssd-streaming to
          * overlap parallel NVMe expert loads with the entire Mixer + Shared Expert! */
+        /* The mixer reads the same R as the shortcut MoE: one launch for both
+         * when nothing between them writes normed. */
+        const bool mix_read_done = is_moe && ds4_m5_has_mixer(il) && T <= 2u &&
+                                   !predict && !(calib && *calib) && !g->ssd_streaming;
         if (is_moe) {
+            if (mix_read_done) {
+                ok = ok && ds4_gpu_m5_wr_read_rms2_tensor(g->rx, g->normed, g->R, m->map, m->size,
+                        l->m5_moe_sc_read->abs_offset, l->m5_moe_sc_norm->abs_offset,
+                        l->m5_attn_read->abs_offset, l->attn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
+            } else {
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->rx, g->R, m->map, m->size,
                     l->m5_moe_sc_read->abs_offset, l->m5_moe_sc_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
+            }
             ok = ok && m5_graph_dense_mm(g->router_logits, m, l->ffn_gate_inp, g->rx, T);
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
                     m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
@@ -30289,6 +30299,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 
         /* 1. Mixer */
         if (ds4_m5_has_mixer(il)) {
+            if (!mix_read_done)
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
                     l->m5_attn_read->abs_offset, l->attn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             ok = ok && m5_mixer_input(g, m, l, T);
