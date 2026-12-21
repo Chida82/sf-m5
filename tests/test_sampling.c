@@ -373,6 +373,31 @@ int main(void) {
                  "top-p");
     compare_case(logits, scratch, semantic_n, 0.8f, 64, 0.9f, 0.05f,
                  "top-k");
+    compare_case(logits, scratch, semantic_n, 1.0f, 100, 1.0f, 0.05f,
+                 "top-k-100");
+    {
+        /* min-p short list: overflow fallback (all equal) and a tiny temperature */
+        float *flat = malloc(4096 * sizeof(*flat));
+        float *flat_scratch = malloc(4096 * sizeof(*flat_scratch));
+        CHECK(flat && flat_scratch, "flat allocation");
+        for (uint32_t i = 0; i < 4096; i++) flat[i] = 3.0f;
+        flat[7] = NAN;
+        compare_case(flat, flat_scratch, 4096, 1.0f, 0, 1.0f, 0.05f, "min-p-overflow");
+        compare_case(logits, scratch, semantic_n, 0.005f, 0, 1.0f, 0.05f, "min-p-tiny-temp");
+        compare_case(logits, scratch, semantic_n, 2.0f, 0, 1.0f, 0.005f, "min-p-card");
+        free(flat);
+        free(flat_scratch);
+    }
+    {
+        /* blocks of 16 skipped once the list is full; non-finite values inside them */
+        float blk[96], blk_scratch[96];
+        for (uint32_t i = 0; i < 96; i++) blk[i] = (float)((i * 37u) % 96u) * 0.05f;
+        blk[40] = INFINITY;
+        blk[50] = NAN;
+        blk[70] = -INFINITY;
+        blk[90] = 9.0f;
+        compare_case(blk, blk_scratch, 96, 1.0f, 4, 1.0f, 0.05f, "top-k-blocks");
+    }
     CHECK(unsetenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == 0,
           "select unrolled argmax default");
     compare_case(logits, scratch, semantic_n, 0.0f, 0, 1.0f, 0.05f,

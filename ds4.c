@@ -23699,6 +23699,43 @@ static int sample_full_vocab(
             }
         }
 
+        /* Few logits survive min-p: collect them in index order, so the sum
+         * and the walk below see the same values in the same order as the
+         * full pass. A raw-logit bound one scaled unit below the rejection
+         * boundary skips the rest without the division; it is used only
+         * where rounding cannot reach that unit, and an overflowing list
+         * falls back to the full pass. */
+        if (have_reject_scaled && temperature >= 1e-2f && fabsf(max_logit) < 1e3f) {
+            enum { SHORT_CAP = 1024 };
+            int sid[SHORT_CAP];
+            float sp[SHORT_CAP];
+            uint32_t ns = 0;
+            const float raw_cut = max_logit + (reject_scaled - 1.0f) * temperature;
+            for (uint32_t i = 0; i < n_vocab && ns <= SHORT_CAP; i++) {
+                const float v = logits[i];
+                if (!(v > raw_cut) || !isfinite(v)) continue;
+                const float scaled = (v - max_logit) / temperature;
+                if (scaled <= reject_scaled) continue;
+                const float p = expf(scaled);
+                if (p < min_rel) continue;
+                if (ns < SHORT_CAP) {
+                    sid[ns] = (int)i;
+                    sp[ns] = p;
+                    sum += p;
+                }
+                ns++;
+            }
+            if (ns <= SHORT_CAP) {
+                if (sum <= 0.0f || !isfinite(sum)) return best;
+                float r = sample_rng_f32(rng) * sum;
+                for (uint32_t i = 0; i < ns; i++) {
+                    r -= sp[i];
+                    if (r <= 0.0f) return sid[i];
+                }
+                return best;
+            }
+            sum = 0.0f;
+        }
         for (uint32_t i = 0; i < n_vocab; i++) {
             const float v = logits[i];
             prob_scratch[i] = -1.0f;
@@ -23829,18 +23866,36 @@ static int sample_top_p_min_p(
     int ids[1024];
     float vals[1024];
     int n = 0;
-    for (uint32_t i = 0; i < n_vocab; i++) {
-        float v = logits[i];
-        if (!isfinite(v)) continue;
-        if (n == top_k && v <= vals[n - 1]) continue;
-        int j = n < top_k ? n++ : n - 1;
-        while (j > 0 && vals[j - 1] < v) {
-            vals[j] = vals[j - 1];
-            ids[j] = ids[j - 1];
-            j--;
+    for (uint32_t i = 0; i < n_vocab;) {
+#if defined(__ARM_NEON)
+        /* A full list rejects most logits: skip blocks of 16 whose maximum
+         * cannot enter it. A NaN maximum never skips, so the per-logit test
+         * below still sees every non-finite value. */
+        if (n == top_k && i + 16u <= n_vocab) {
+            const float32x4_t m = vmaxq_f32(vmaxq_f32(vld1q_f32(logits + i), vld1q_f32(logits + i + 4)),
+                                            vmaxq_f32(vld1q_f32(logits + i + 8), vld1q_f32(logits + i + 12)));
+            if (vmaxvq_f32(m) <= vals[n - 1]) {
+                i += 16u;
+                continue;
+            }
         }
-        vals[j] = v;
-        ids[j] = (int)i;
+#endif
+        const uint32_t end = (n == top_k && i + 16u <= n_vocab) ? i + 16u : i + 1u;
+        for (; i < end; i++) {
+            float v = logits[i];
+            uint32_t bits;
+            memcpy(&bits, &v, sizeof(bits));
+            if ((bits & 0x7f800000u) == 0x7f800000u) continue;
+            if (n == top_k && v <= vals[n - 1]) continue;
+            int j = n < top_k ? n++ : n - 1;
+            while (j > 0 && vals[j - 1] < v) {
+                vals[j] = vals[j - 1];
+                ids[j] = ids[j - 1];
+                j--;
+            }
+            vals[j] = v;
+            ids[j] = (int)i;
+        }
     }
     if (n == 0) return sample_argmax(logits, n_vocab);
 
@@ -26053,6 +26108,7 @@ struct ds4_session {
     float presence_penalty;
     float *presence_bias, *penalized_logits;
     float *mtp_logits;
+    float *m5_verify_logits;
     int greedy_splitkv_anchor_len;
 #ifndef DS4_NO_GPU
 #endif
@@ -33426,6 +33482,7 @@ void ds4_session_free(ds4_session *s) {
 #ifndef DS4_NO_GPU
 #endif
     free(s->mtp_logits);
+    free(s->m5_verify_logits);
 #ifndef DS4_NO_GPU
     free(s->dspark_rewind_logits);
 #endif
@@ -36591,7 +36648,9 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
     }
 
     const bool gpu_greedy = use_gpu && temperature <= 0.0f && s->presence_penalty == 0.0f;
-    float *verify_logits = gpu_greedy ? NULL : xmalloc(2u * (size_t)V * sizeof(float));
+    /* two rows, kept on the session: a fresh 2 MB block per cycle costs page faults */
+    if (!gpu_greedy && !s->m5_verify_logits) s->m5_verify_logits = xmalloc(2u * (size_t)V * sizeof(float));
+    float *verify_logits = gpu_greedy ? NULL : s->m5_verify_logits;
     int32_t verify_argmax[2] = { -1, -1 };
     const int pair[2] = { first_token, draft };
     s->m5_argmax_valid = false;
@@ -36608,7 +36667,6 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
     }
 #endif
     if (!ok) {
-        free(verify_logits);
         s->checkpoint_valid = false;
         if (errlen) snprintf(err, errlen, "Mistral 5 MTP verify forward failed at pos %u", pos);
         return -1;
@@ -36647,7 +36705,6 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
             s->m5_argmax_valid = true;
         } else {
             memcpy(s->logits, verify_logits + V, (size_t)V * sizeof(float));
-            free(verify_logits);
         }
         token_vec_push(&s->checkpoint, first_token);
         token_vec_push(&s->checkpoint, draft);
@@ -36661,7 +36718,6 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
      * in-kernel, populated KV/idx_k at pos, saved mtp_h[0], and computed verify_logits[0..V-1].
      * Restore the post-tok0 GDP snapshot and rewind pos to pos+1 with ZERO second forward pass! */
     if (use_cpu) {
-        free(verify_logits);
         mistral5_ref_snap_restore(&s->m5_state);
         mistral5_ref_forward_token(m, w, &s->m5_state, first_token, pos, s->logits);
     }
@@ -36676,12 +36732,8 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
         } else {
             memcpy(s->logits, verify_logits, (size_t)V * sizeof(float));
         }
-        free(verify_logits);
     }
 #endif
-    else {
-        free(verify_logits);
-    }
     token_vec_push(&s->checkpoint, first_token);
     s->checkpoint_valid = true;
     accepted[0] = first_token;
