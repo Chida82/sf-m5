@@ -43522,6 +43522,7 @@ enum {
     M5_K_TP_FILTER,
     M5_K_VIS_ROTATE,
     M5_K_VIS_ATTEND,
+    M5_K_CAT2,
     M5_K_CONV1D_SILU3,
     M5_K_WR_READ_RMS2,
     M5_K_COUNT
@@ -43555,6 +43556,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_tp_filter_experts",
     "kernel_m5_vis_rotate",
     "kernel_m5_vis_attend",
+    "kernel_m5_cat2",
     "kernel_m5_conv1d_silu3",
     "kernel_m5_wr_read_rms2",
 };
@@ -43652,6 +43654,21 @@ int ds4_gpu_m5_wr_read_rms2_tensor(
     }
     return m5_dispatch(M5_K_WR_READ_RMS2, &args, sizeof(args), b, 7,
                        MTLSizeMake(n_tokens, 2, 1), MTLSizeMake(256, 1, 1));
+}
+
+int ds4_gpu_m5_cat2_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
+                           uint32_t n_tokens, uint32_t dim) {
+    struct { uint32_t n_tokens, dim; } args = { n_tokens, dim };
+    const uint64_t half = (uint64_t)n_tokens * dim * sizeof(float);
+    qwen4_bind bind[3];
+    if (n_tokens == 0 || dim == 0 ||
+        !qwen4_bind_tensor(&bind[0], a, half, "m5 cat a") ||
+        !qwen4_bind_tensor(&bind[1], b, half, "m5 cat b") ||
+        !qwen4_bind_tensor(&bind[2], out, 2u * half, "m5 cat out")) {
+        return 0;
+    }
+    return m5_dispatch(M5_K_CAT2, &args, sizeof(args), bind, 3,
+                       MTLSizeMake((dim + 255u) / 256u, n_tokens, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_m5_wr_read_rms_tensor(

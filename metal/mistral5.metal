@@ -252,6 +252,25 @@ struct ds4_metal_args_m5_norm {
     float    eps;
 };
 
+struct ds4_metal_args_m5_cat2 {
+    uint32_t n_tokens;
+    uint32_t dim;
+};
+
+/* out[t] = [a[t] | b[t]]: the two halves of a concatenated input row. */
+kernel void kernel_m5_cat2(
+        constant ds4_metal_args_m5_cat2 & args,
+        device const float *a,
+        device const float *b,
+        device float       *out,
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint d = gid.x, t = gid.y;
+    if (d >= args.dim || t >= args.n_tokens) return;
+    device float *o = out + (uint64_t)t * 2u * args.dim;
+    o[d] = a[(uint64_t)t * args.dim + d];
+    o[args.dim + d] = b[(uint64_t)t * args.dim + d];
+}
+
 kernel void kernel_m5_rmsnorm(
         constant ds4_metal_args_m5_norm & args,
         device const float *x,

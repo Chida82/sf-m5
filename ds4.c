@@ -30743,6 +30743,46 @@ static bool m5_graph_mtp_predict(ds4_m5_gpu_graph *g, const ds4_model *m, const 
                                  uint32_t h_row, int tok, float *logits_out) {
     return m5_graph_mtp_predict_ex(g, m, w, h_row, tok, logits_out, NULL);
 }
+
+/* Fill the predictor's attention cache for a prefilled chunk: row t pairs the
+ * chunk's final hidden row h[t] with the token after it, next[t], as one
+ * cache-only predictor step per token would. Reads R as the last forward
+ * left it; reuses scratch the forward no longer needs. */
+static bool m5_graph_mtp_prime(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                               const int *next, uint32_t n) {
+    if (n == 0) return true;
+    /* shortcut: not under tensor parallelism, which this child has not run with Mistral */
+    if (!g->mtp_kv_k || !g->mtp_kv_v || !w->m5_mtp_attn_q || !w->m5_mtp_eh_proj || g->tp_world > 1u ||
+        n > g->cap_tokens || g->mtp_pos + n > g->ctx_cap) return true;
+    const uint32_t E = DS4_N_EMBD, V = DS4_N_VOCAB, WR = g_ds4_m5.wide_residual_count;
+    if (!ds4_gpu_tensor_write(g->token_ids, 0, next, (uint64_t)n * sizeof(int32_t))) return false;
+    if (!ds4_gpu_begin_commands()) return false;
+    bool ok = ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
+                  w->output_wide_read->abs_offset, w->output_norm->abs_offset, n, E, WR, DS4_RMS_EPS) != 0;
+    ok = ok && ds4_gpu_m5_embed_replicate_tensor(g->rx, g->token_ids, m->map, m->size,
+                  w->token_embd->abs_offset, w->token_embd->type, n, E, V, 1) != 0;
+    ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->u, g->rx, m->map, m->size,
+                  w->m5_mtp_enorm->abs_offset, n, E, 0, DS4_RMS_EPS) != 0;
+    ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->u_sh, g->normed, m->map, m->size,
+                  w->m5_mtp_hnorm->abs_offset, n, E, 0, DS4_RMS_EPS) != 0;
+    ok = ok && ds4_gpu_m5_cat2_tensor(g->ffn_h, g->u, g->u_sh, n, E) != 0;
+    ok = ok && m5_graph_dense_mm(g->u, m, w->m5_mtp_eh_proj, g->ffn_h, n);
+    ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->normed, g->u, m->map, m->size,
+                  w->m5_mtp_attn_norm->abs_offset, n, E, 0, DS4_RMS_EPS) != 0;
+    ok = ok && m5_graph_dense_mm(g->k_buf, m, w->m5_mtp_attn_k, g->normed, n);
+    ok = ok && m5_graph_dense_mm(g->v_buf, m, w->m5_mtp_attn_v, g->normed, n);
+    ok = ok && ds4_gpu_m5_kv_store_tensor(g->mtp_kv_k, g->mtp_kv_v, g->k_buf, g->v_buf,
+                  n, DS4_N_HEAD_KV * DS4_N_HEAD_DIM, g->mtp_pos) != 0;
+    if (ok && g_ds4_m5.dsa_n_head > 0 && w->m5_mtp_idx_wk && g->mtp_idx_k) {
+        ok = ok && m5_graph_dense_mm(g->idx_ki_raw, m, w->m5_mtp_idx_wk, g->normed, n);
+        ok = ok && ds4_gpu_m5_layernorm_tensor(g->mtp_idx_k, g->idx_ki_raw, m->map, m->size,
+                      w->m5_mtp_idx_k_norm->abs_offset, w->m5_mtp_idx_k_norm_bias->abs_offset,
+                      n, g_ds4_m5.dsa_head_dim, g->mtp_pos, 1e-6f) != 0;
+    }
+    if (!ds4_gpu_end_commands()) ok = false;
+    if (ok) g->mtp_pos += n;
+    return ok;
+}
 #endif
 
 static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prompt,
@@ -34463,6 +34503,14 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->m5_graph.vis_span_count = 0;
             s->checkpoint_valid = false;
             snprintf(err, errlen, "Mistral 5 GPU prefill failed at token %d", i);
+            return 1;
+        }
+        if (e->glm_mtp &&
+            !m5_graph_mtp_prime(&s->m5_graph, &e->model, &e->weights, prompt->v + i + 1, last ? step - 1u : step)) {
+            s->m5_graph.vis_spans = NULL;
+            s->m5_graph.vis_span_count = 0;
+            s->checkpoint_valid = false;
+            snprintf(err, errlen, "Mistral 5 MTP priming failed at token %d", i);
             return 1;
         }
         for (uint32_t j = 0; j < step; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
