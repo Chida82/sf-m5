@@ -9,18 +9,17 @@ written here: ask git, which cannot go stale --
 Everything that works here works because of ds4, llama.cpp and GGML; see
 `LICENSE` and the acknowledgements below.
 
-## Acknowledgements to llama.cpp and GGML
+The code is self-contained and deliberately narrow, not a general GGUF runner:
+it loads the Mistral 5 GGUF files listed below and refuses anything whose
+`general.architecture` is not `mistral5`.
 
-`ds4.c` does not link against GGML, but it **exists thanks to the path opened by the
-llama.cpp project and the kernels, quantization formats, GGUF ecosystem, and hard-won
-engineering knowledge developed there**.
-We are thankful and indebted to [`llama.cpp`](https://github.com/ggml-org/llama.cpp)
-and its contributors. Their implementation, kernels, tests, and design choices were
-an essential reference while building this DeepSeek V4 specific inference path.
-Some source-level pieces are retained or adapted here under the MIT license: GGUF
-quant layouts and tables, CPU quant/dot logic, and certain kernels. For this
-reason, and because we are genuinely grateful, we keep the GGML authors copyright
-notice in our `LICENSE` file.
+We test things in integration: model loading, prompt rendering, tool calls,
+KV state, vision and the HTTP server are built and tested together. The
+repository also includes tools and data for quality and speed measurement.
+
+> **Use at your own risk.** This project is provided as is, without warranty
+> of any kind (see `LICENSE`). Whoever builds, runs or changes it does so at
+> their own risk and is solely responsible for the consequences.
 
 ## Why this fork exists
 
@@ -29,12 +28,148 @@ is meant to be read and changed with a coding agent: a working template to
 adapt to your model and hardware, not a product that covers every setup. This
 fork pushes both ideas to the end: one model family, one backend, and nothing
 else in the tree. Code for other models, other GPU backends and the bundled
-agent is deleted, not hidden behind flags. The result is a source tree small
+agent is deleted, not hidden behind flags. At the merge-base upstream tracks
+3,537 files and about 352,000 lines of C, Objective-C and Metal; this tree
+tracks 225 files and about 217,000 lines. The result is a source tree small
 enough that a person, or an LLM, can load it and see how Mistral 5 actually
 runs, which makes it cheap to try an idea, measure it and keep or drop it.
 
 Metal is the only GPU backend because the only hardware this fork is developed
 and tested on is an Apple M5 Max.
+
+The work so far has gone into Nano: its decode, its built-in MTP draft and
+its prefill. Flash shares every kernel with Nano, so it inherits whatever
+helps a shared kernel, but nothing has been tuned for it yet, and in
+particular its SSD streaming path is still upstream's. None of it changed
+what the model writes: every speed-up keeps the output bit for bit identical
+(see "Speed without changing the output" below).
+
+## Speed
+
+> **Hardware.** Every performance number in this repository was measured on
+> one machine: an Apple **M5 Max with 128 GB** of unified memory, with the
+> GGUFs on its internal SSD. Other Macs will give different absolute numbers.
+
+Both models are the `-best` files (Q8_0 dense weights, MXFP4 routed experts).
+Nano runs resident; Flash runs with `--ssd-streaming` and the automatic expert
+cache (62.08 GiB, 5698 experts), as `sfctl` serves it.
+
+### Nano, against ds4
+
+Same GGUF, same flags, upstream's own bench and CLI:
+
+| Measurement | ds4 t/s | sf t/s | sf vs ds4 |
+|---|---:|---:|---:|
+| *commit* | `dd23541` | `1aa61e3` | *+ is better* |
+| prefill, first 2048 tokens | 1230.8 | 1383.4 | +12.4% |
+| prefill, +2048 to context 4096 | 1159.0 | 1283.0 | +10.7% |
+| prefill, +4096 to context 8192 | 1128.9 | 1236.8 | +9.6% |
+| prefill, +8192 to context 16384 | 1085.1 | 1196.6 | +10.3% |
+| prefill, +16384 to context 32768 | 1048.6 | 1151.9 | +9.9% |
+| decode after a 1,843-token prompt | 68.6 | 74.8 | +9.1% |
+| decode after a 7,346-token prompt | 67.0 | 73.0 | +8.9% |
+| decode after a 29,599-token prompt | 63.5 | 68.7 | +8.1% |
+| short code prompt, decode | 69.8 | 76.5 | +9.5% |
+| short code prompt, decode with `--mtp` | 81.0 | 92.4 | +14.2% |
+| short prose prompt, decode | 69.9 | 76.5 | +9.4% |
+| short prose prompt, decode with `--mtp` | 80.0 | 91.3 | +14.1% |
+
+Where it comes from:
+- **Prefill, about +10%.** The MoE router of every layer is an F32
+  3072x512 matrix. ds4 reads it once per token; here one launch keeps a block
+  of the matrix in registers and walks 64 tokens through it (`70` in
+  `openspec/changes/archive`). The router went from 6.4 to 1.2 ms per layer
+  on a 2048-token chunk. The routed experts, about half of the prefill, run
+  as in ds4: wider expert tiles were measured and lost (`75`, closed).
+- **Decode, about +9%.** Fewer launches and fewer passes over memory per
+  token: the q, k and v convolutions of the gated delta layers in one launch,
+  the MoE shortcut and the mixer residual read in one launch, the wide
+  residual kept in registers, the command buffer committed every fourth layer,
+  and a cheaper sampler (top-k walk, min-p short list).
+- **MTP, about +14%.** On top of the decode gains, the draft scores only the
+  first 131072 vocabulary rows for its argmax, and the MTP predictor cache is
+  filled during prefill instead of after it.
+
+Short prompts (22-29 tokens) prefill at the same speed in both builds: a
+prompt that short is launch-bound, and none of the changes above touch it.
+
+### Flash, against ds4 (not optimized yet)
+
+**Flash has not been optimized in this fork.** The numbers below show only
+what it gets for free from kernels it shares with Nano. Its SSD streaming
+path, which decides most of its speed on a 128 GB Mac, is upstream's,
+unchanged: expert reads, the expert cache and its prefetch have not been
+worked on yet.
+
+| Measurement | ds4 t/s | sf t/s | sf vs ds4 |
+|---|---:|---:|---:|
+| *commit* | `dd23541` | `1aa61e3` | *+ is better* |
+| prefill, first 2048 tokens | 171.7 | 178.4 | +3.9% |
+| prefill, +2048 to context 4096 | 239.0 | 250.6 | +4.9% |
+| prefill, +4096 to context 8192 | 255.8 | 269.5 | +5.3% |
+| prefill, +8192 to context 16384 | 258.3 | 267.2 | +3.4% |
+| prefill, +16384 to context 32768 | 249.7 | 259.9 | +4.1% |
+| decode after a 1,843-token prompt | 14.2 | 14.2 | +0.1% |
+| decode after a 7,346-token prompt | 13.9 | 13.9 | -0.1% |
+| short code prompt, decode | 13.5 | 13.5 | +0.1% |
+| short code prompt, decode with `--mtp` | 13.6 | 14.1 | +4.2% |
+
+The router change carries over to prefill (10.5 to 5.1 ms per layer on
+Flash's 5632x512 router), worth 3-5% because the rest of a Flash prefill
+waits on expert reads. Plain decode is flat: one token at a time, Flash
+spends its time reading missing experts from the SSD, and the per-token GPU
+work that the Nano changes shave is hidden behind those reads. MTP gains 4%
+from the cheaper draft. Making SSD streaming faster is the open work for
+Flash.
+
+### How it was measured
+
+On 2026-12-21, ds4 at the merge-base `dd23541` against this child at `main`
+`1aa61e3`, both built with `make`:
+- The prefill rows use the bench (`ds4-bench`, `sf-m5-bench`) on *I Promessi
+  Sposi*, with frontiers from 2048 to 32768 doubling and `--gen-tokens 0`.
+  Each row is the speed of the tokens added since the previous frontier.
+- The decode rows use the CLI (`--nothink --temp 0 -n 256 --ctx 40960`):
+  the first 6.8, 27 and 108 KB of the same text as prompts, and two short
+  prompts, an LRU cache in C for code and a B-tree explanation for prose. The
+  rows give the CLI's own generation speed.
+- Runs alternate ds4, sf, sf, ds4. Nano's prefill rows are the mean of four
+  runs per build, every other row the mean of two. A build's runs agreed
+  within 5% on every prefill row and within 1% on every decode row.
+- `fanboost` was running with its thermal protection active, so the fans go
+  to full speed above 85 °C and back to Apple's curve below 75 °C, as in the
+  other StarForge children. Runs followed each other with no cool-down;
+  each started with the chip at 70-101 °C.
+- The generated text of every CLI run is identical between ds4 and this
+  child, with and without `--mtp`.
+
+The bench CSVs, the summary and the starting temperatures are in
+`speed-bench/readme-20261221`. `docs/PERFORMANCE.md` gives the bench
+commands.
+
+## Speed without changing the output
+
+**Every performance change so far has left the model's output bit for bit
+identical.** No precision is traded for speed: no lower-precision KV cache, no
+approximate kernel, no route that changes a single logit.
+
+| Path | Guarantee |
+|---|---|
+| Prefill and decode | logits **byte-identical** to the build before each step, on prose and code prompts at frontiers up to 32768, plus greedy logprobs plain, with `--mtp` and with an image |
+| Against upstream ds4 | greedy output **token-identical** to ds4 at the merge-base (every CLI run above) |
+
+**How it is checked.** Every change goes through:
+- `make test`, whose output must name the tests that ran, and
+  `ds4_test --metal-kernels`, where each optimized kernel is compared with
+  the path it replaces (the router tile, for example, must match the
+  one-token matvec byte for byte at Nano's and Flash's widths);
+- the model-backed gate: prefill logits dumped at every frontier
+  (`sf-m5-bench --dump-frontier-logits-dir`) and greedy logprobs
+  (`sf-m5 --dump-logprobs`) compared byte for byte with the previous build;
+- an A B B A timing run, kept only when the target gains and no other metric
+  loses;
+- the StarForge parity oracle (`tools/parity-check.sh sf-m5`) against
+  upstream ds4 at the merge-base.
 
 ## Scope
 
@@ -127,6 +262,19 @@ variants, `m5-nano` and `m5-flash`, one at a time. See `sfctl/README.md`.
 gate: greedy output of Nano, plain and with `--mtp`, and an image prompt must
 stay byte-identical to upstream at the merge-base, at the same speed. The
 StarForge orchestrator runs the same comparison as `tools/parity-check.sh sf-m5`.
+
+## Acknowledgements to llama.cpp and GGML
+
+`ds4.c` does not link against GGML, but it **exists thanks to the path opened by the
+llama.cpp project and the kernels, quantization formats, GGUF ecosystem, and hard-won
+engineering knowledge developed there**.
+We are thankful and indebted to [`llama.cpp`](https://github.com/ggml-org/llama.cpp)
+and its contributors. Their implementation, kernels, tests, and design choices were
+an essential reference while building this DeepSeek V4 specific inference path.
+Some source-level pieces are retained or adapted here under the MIT license: GGUF
+quant layouts and tables, CPU quant/dot logic, and certain kernels. For this
+reason, and because we are genuinely grateful, we keep the GGML authors copyright
+notice in our `LICENSE` file.
 
 ## Licence
 
