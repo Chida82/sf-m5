@@ -43522,6 +43522,7 @@ enum {
     M5_K_TP_FILTER,
     M5_K_VIS_ROTATE,
     M5_K_VIS_ATTEND,
+    M5_K_CONV1D_SILU3,
     M5_K_COUNT
 };
 
@@ -43553,6 +43554,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_tp_filter_experts",
     "kernel_m5_vis_rotate",
     "kernel_m5_vis_attend",
+    "kernel_m5_conv1d_silu3",
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
@@ -43731,6 +43733,48 @@ int ds4_gpu_m5_conv1d_silu_tensor(
     const uint32_t tiles = conv_k == 4 && n_tokens >= 16 && !hist_snap_t0 ? (n_tokens + 7) / 8 : 1;
     return m5_dispatch(M5_K_CONV1D_SILU, &args, sizeof(args), b, 5,
                        MTLSizeMake((channels + 255u) / 256u, tiles, 1), MTLSizeMake(256, 1, 1));
+}
+
+int ds4_gpu_m5_conv1d_silu3_tensor(
+        ds4_gpu_tensor *const *out, ds4_gpu_tensor *const *hist, ds4_gpu_tensor *const *hist_snap_t0,
+        const ds4_gpu_tensor *const *x, const void *model_map, uint64_t model_size,
+        const uint64_t *cw_offset, const uint32_t *channels, uint32_t n_tokens, uint32_t conv_k) {
+    if (n_tokens == 0 || n_tokens > 2u || conv_k == 0) return 0;
+    struct { uint32_t n_tokens, channels, conv_k, save_t0; } args[3];
+    qwen4_bind b[15];
+    const uint64_t ht = conv_k > 1u ? (uint64_t)(conv_k - 1u) : 1u;
+    NSUInteger groups = 0;
+    for (int i = 0; i < 3; i++) {
+        const uint32_t C = channels[i];
+        args[i].n_tokens = n_tokens; args[i].channels = C; args[i].conv_k = conv_k;
+        args[i].save_t0 = hist_snap_t0[i] ? 1u : 0u;
+        if (C == 0 ||
+            !qwen4_bind_tensor(&b[i * 5 + 0], x[i], (uint64_t)n_tokens * C * sizeof(float), "m5 conv x") ||
+            !qwen4_bind_weight(&b[i * 5 + 1], model_map, model_size, cw_offset[i], (uint64_t)C * conv_k * sizeof(float), "m5 conv cw") ||
+            !qwen4_bind_tensor(&b[i * 5 + 2], hist[i], ht * C * sizeof(float), "m5 conv hist") ||
+            !qwen4_bind_tensor(&b[i * 5 + 3], out[i], (uint64_t)n_tokens * C * sizeof(float), "m5 conv out") ||
+            !qwen4_bind_tensor(&b[i * 5 + 4], hist_snap_t0[i] ? hist_snap_t0[i] : hist[i], ht * C * sizeof(float), "m5 conv snap")) {
+            return 0;
+        }
+        groups += (C + 255u) / 256u;
+    }
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    @autoreleasepool {
+        if (!g_m5_pipelines[M5_K_CONV1D_SILU3]) {
+            g_m5_pipelines[M5_K_CONV1D_SILU3] = ds4_gpu_get_pipeline(m5_kernel_names[M5_K_CONV1D_SILU3]);
+            if (!g_m5_pipelines[M5_K_CONV1D_SILU3]) return 0;
+        }
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:g_m5_pipelines[M5_K_CONV1D_SILU3]];
+        for (int i = 0; i < 3; i++) [enc setBytes:&args[i] length:sizeof(args[i]) atIndex:(NSUInteger)i];
+        for (int i = 0; i < 15; i++) [enc setBuffer:b[i].buf offset:b[i].off atIndex:(NSUInteger)(i + 3)];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, m5_kernel_names[M5_K_CONV1D_SILU3]);
+    }
 }
 
 int ds4_gpu_m5_gdp_scan_tensor(

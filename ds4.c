@@ -30294,6 +30294,21 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && m5_mixer_input(g, m, l, T);
             if (ds4_m5_is_gdp(il)) {
                 const bool snap_t0 = (T == 2u && all_logits && g->mtp_h != NULL);
+                /* q, k and v convolutions in one launch at decode and verify */
+                bool conv_done = false;
+                if (ok && T <= 2u) {
+                    ds4_gpu_tensor *co[3] = {g->q_conv, g->k_conv, g->v_conv};
+                    ds4_gpu_tensor *ch[3] = {g->gdp_q_hist[il], g->gdp_k_hist[il], g->gdp_v_hist[il]};
+                    ds4_gpu_tensor *cs[3] = {snap_t0 ? g->mtp_snap_gdp_q_hist[il] : NULL,
+                                             snap_t0 ? g->mtp_snap_gdp_k_hist[il] : NULL,
+                                             snap_t0 ? g->mtp_snap_gdp_v_hist[il] : NULL};
+                    const ds4_gpu_tensor *cx[3] = {g->q_buf, g->k_buf, g->v_buf};
+                    const uint64_t cwo[3] = {l->m5_gdp_q_conv->abs_offset, l->m5_gdp_k_conv->abs_offset,
+                                             l->m5_gdp_v_conv->abs_offset};
+                    const uint32_t cc[3] = {qk_dim, nh * qk_dim, nh * v_dim};
+                    conv_done = ds4_gpu_m5_conv1d_silu3_tensor(co, ch, cs, cx, m->map, m->size, cwo, cc, T, ck) != 0;
+                }
+                if (!conv_done) {
                 ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->q_conv, g->gdp_q_hist[il],
                         snap_t0 ? g->mtp_snap_gdp_q_hist[il] : NULL, g->q_buf,
                         m->map, m->size, l->m5_gdp_q_conv->abs_offset, T, qk_dim, ck);
@@ -30303,6 +30318,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->v_conv, g->gdp_v_hist[il],
                         snap_t0 ? g->mtp_snap_gdp_v_hist[il] : NULL, g->v_buf,
                         m->map, m->size, l->m5_gdp_v_conv->abs_offset, T, nh * v_dim, ck);
+                }
                 ok = ok && ds4_gpu_m5_gdp_scan_tensor(g->o_buf, g->gdp_state[il],
                         snap_t0 ? g->mtp_snap_gdp_state[il] : NULL,
                         g->q_conv, g->k_conv, g->v_conv, g->dec_buf, g->beta_buf,

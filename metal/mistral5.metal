@@ -324,14 +324,14 @@ struct ds4_metal_args_m5_conv {
     uint32_t save_t0;
 };
 
-kernel void kernel_m5_conv1d_silu(
+static inline void m5_conv1d_silu_body(
         constant ds4_metal_args_m5_conv & args,
-        device const float *x,            /* [T][C] */
-        device const float *cw,           /* [C][conv_k] */
-        device float       *hist,         /* [conv_k - 1][C] (updated in-place) */
-        device float       *out,          /* [T][C] */
-        device float       *hist_snap_t0, /* [conv_k - 1][C] (written after t==0 when save_t0!=0) */
-        uint2 gid [[thread_position_in_grid]]) {
+        device const float *x,
+        device const float *cw,
+        device float       *hist,
+        device float       *out,
+        device float       *hist_snap_t0,
+        uint2 gid) {
     const uint c = gid.x;
     if (c >= args.channels) return;
     const uint C = args.channels;
@@ -375,6 +375,34 @@ kernel void kernel_m5_conv1d_silu(
     }
 
     for (uint k = 0; k < HT; k++) hist[(uint64_t)k * C + c] = hbuf[k];
+}
+
+kernel void kernel_m5_conv1d_silu(
+        constant ds4_metal_args_m5_conv & args,
+        device const float *x,            /* [T][C] */
+        device const float *cw,           /* [C][conv_k] */
+        device float       *hist,         /* [conv_k - 1][C] (updated in-place) */
+        device float       *out,          /* [T][C] */
+        device float       *hist_snap_t0, /* [conv_k - 1][C] (written after t==0 when save_t0!=0) */
+        uint2 gid [[thread_position_in_grid]]) {
+    m5_conv1d_silu_body(args, x, cw, hist, out, hist_snap_t0, gid);
+}
+
+/* The q, k and v convolutions of one GDP layer in one launch, one tile:
+ * each 256-thread group belongs to one of them. */
+kernel void kernel_m5_conv1d_silu3(
+        constant ds4_metal_args_m5_conv & a0,
+        constant ds4_metal_args_m5_conv & a1,
+        constant ds4_metal_args_m5_conv & a2,
+        device const float *x0, device const float *cw0, device float *h0, device float *o0, device float *s0,
+        device const float *x1, device const float *cw1, device float *h1, device float *o1, device float *s1,
+        device const float *x2, device const float *cw2, device float *h2, device float *o2, device float *s2,
+        uint tg [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint n0 = (a0.channels + 255u) / 256u, n1 = (a1.channels + 255u) / 256u;
+    if (tg < n0) m5_conv1d_silu_body(a0, x0, cw0, h0, o0, s0, uint2(tg * 256u + tid, 0));
+    else if (tg < n0 + n1) m5_conv1d_silu_body(a1, x1, cw1, h1, o1, s1, uint2((tg - n0) * 256u + tid, 0));
+    else m5_conv1d_silu_body(a2, x2, cw2, h2, o2, s2, uint2((tg - n0 - n1) * 256u + tid, 0));
 }
 
 /* --- 6. Gated DeltaProduct: Householder Recurrence Scan ----------------- */

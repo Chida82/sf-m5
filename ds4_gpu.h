@@ -2164,6 +2164,10 @@ void ds4_gpu_decode_graphs_invalidate(void);
  * gathered MTP draft head); same kernel and geometry as the model-range path. */
 /* M3 Ultra decode defaults; DS4_QWEN4_DECODE_FUSIONS=0 restores old paths. */
 /* Single-token F16 injection: old_R/old_inj and next_R/inj_part must be distinct. */
+int ds4_gpu_m5_conv1d_silu3_tensor(
+        ds4_gpu_tensor *const *out, ds4_gpu_tensor *const *hist, ds4_gpu_tensor *const *hist_snap_t0,
+        const ds4_gpu_tensor *const *x, const void *model_map, uint64_t model_size,
+        const uint64_t *cw_offset, const uint32_t *channels, uint32_t n_tokens, uint32_t conv_k);
 int ds4_gpu_qwen4_q8_pair_tensor(
         ds4_gpu_tensor       *out0,
         ds4_gpu_tensor       *out1,
