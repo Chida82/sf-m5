@@ -205,6 +205,70 @@ done:
     ds4_tokens_free(&prompt);
 }
 
+/* The attention caches start at 8192 rows. Decoding past them copies every row;
+ * syncing the longer prompt sizes them first and copies nothing. Both must give
+ * the same logits, also after a restore and after going back to a short text. */
+static void test_mistral5_kv_growth(void) {
+    enum { PREFIX = 8192, SHORT = 100, CTX = PREFIX + 8 };
+    ds4_engine *e = test_get_engine(false);
+    if (!e) return;
+    ds4_session *live = NULL, *restored = NULL;
+    char err[192] = {0};
+    static int ids[PREFIX + 1];
+    for (int i = 0; i < PREFIX; i++) ids[i] = 65 + (i * 13 + i / 7) % 97;
+    ids[PREFIX] = 72;
+    ds4_tokens prompt = {.v = ids, .len = SHORT, .cap = PREFIX + 1};
+    const int vocab = ds4_engine_vocab_size(e);
+    const size_t row = (size_t)vocab * sizeof(float);
+    float *a = malloc(row), *b = malloc(row);
+    FILE *small = tmpfile(), *large = tmpfile();
+    TEST_ASSERT(a && b && small && large);
+    TEST_ASSERT(ds4_session_create(&live, e, CTX) == 0);
+    TEST_ASSERT(ds4_session_create(&restored, e, CTX) == 0);
+    if (!a || !b || !small || !large || !live || !restored) goto done;
+
+    TEST_ASSERT(ds4_session_sync(live, &prompt, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_save_payload(live, small, err, sizeof(err)) == 0);
+
+    prompt.len = PREFIX;
+    TEST_ASSERT(ds4_session_sync(live, &prompt, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_eval(live, ids[PREFIX], err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_copy_logits(live, a, vocab) == vocab);
+    TEST_ASSERT(ds4_session_save_payload(live, large, err, sizeof(err)) == 0);
+    const off_t large_bytes = ftello(large), small_bytes = ftello(small);
+    rewind(large);
+    rewind(small);
+    TEST_ASSERT(ds4_session_load_payload(restored, large, (uint64_t)large_bytes, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_pos(restored) == PREFIX + 1);
+
+    ds4_session_invalidate(live);
+    prompt.len = PREFIX + 1;
+    TEST_ASSERT(ds4_session_sync(live, &prompt, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_copy_logits(live, b, vocab) == vocab);
+    TEST_ASSERT(!memcmp(a, b, row));
+    for (int tok = 73; tok <= 78; tok++) {
+        if (tok == 76) { /* both go back to the short text: one restored, one replayed */
+            prompt.len = SHORT;
+            TEST_ASSERT(ds4_session_load_payload(restored, small, (uint64_t)small_bytes, err, sizeof(err)) == 0);
+            ds4_session_invalidate(live);
+            TEST_ASSERT(ds4_session_sync(live, &prompt, err, sizeof(err)) == 0);
+        }
+        TEST_ASSERT(ds4_session_eval(live, tok, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_eval(restored, tok, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(live, a, vocab) == vocab);
+        TEST_ASSERT(ds4_session_copy_logits(restored, b, vocab) == vocab);
+        TEST_ASSERT(!memcmp(a, b, row));
+    }
+done:
+    if (err[0]) fprintf(stderr, "mistral5-kv-growth: %s\n", err);
+    if (small) fclose(small);
+    if (large) fclose(large);
+    free(a);
+    free(b);
+    ds4_session_free(restored);
+    ds4_session_free(live);
+}
+
 /* Qwen3.8 rewind: one token back restores the verify snapshot, anything else
  * resets the recurrent state and replays the kept tokens on the next eval;
  * both must land on the logits a fresh session produces for the same tokens. */
@@ -7572,6 +7636,7 @@ static const ds4_test_entry test_entries[] = {
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--mistral5-pair-rewind", "mistral5-pair-rewind", "keep the first token of an accepted Mistral 5 GPU pair", test_mistral5_pair_rewind},
+    {"--mistral5-kv-growth", "mistral5-kv-growth", "attention caches grow past 8192 rows without changing a logit", test_mistral5_kv_growth},
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
     {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},

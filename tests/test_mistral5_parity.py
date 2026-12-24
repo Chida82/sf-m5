@@ -916,6 +916,25 @@ def test_ssd_read_ahead(tmp: str) -> None:
     print(f"[PASS] SSD read-ahead ({gpu}, 4 MoE layers, 32/33 slots, decode tail)")
 
 
+def test_metal_kv_growth(tmp: str) -> None:
+    if detect_gpu_flag() != "--metal":
+        return
+    # Dense attention reads every cached row. The sparse Mini keeps so few keys
+    # that a damaged copy can go unnoticed there; it covers the index cache.
+    for dsa in (False, True):
+        cfg = m5c.mini_config(with_dsa=dsa)
+        cfg["context_length"] = 8200
+        w = m5c.GGUFWriter()
+        m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens())
+        for name, (shape, data, _) in m5c.make_synthetic_weights(cfg).items():
+            w.add_tensor(name, shape, m5c.QTYPE_F32, data.tobytes())
+        path = os.path.join(tmp, f"kv-growth-{dsa}.gguf")
+        w.write(path)
+        run([os.path.join(REPO_ROOT, "ds4_test"), "--mistral5-kv-growth"],
+            env={"DS4_TEST_MODEL": path, "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
+    print("[PASS] Metal KV growth and restore past 8,192 rows match a replay")
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -1528,6 +1547,7 @@ def main() -> None:
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
+        test_metal_kv_growth(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_mtp_drafted_stop_token(tmp)
