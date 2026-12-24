@@ -207,6 +207,74 @@ kernel void kernel_m5_wr_read_rms2(
     else m5_wr_read_rms_body(args, R, read1, norm1, out1, smem, tgpig.x, tid, tg_sz.x);
 }
 
+/* The three-stream read for one or two decode rows, with 1024 threads. The
+ * first 256 threads add the squares in the order of the 256-thread kernel,
+ * so the result is identical. Rows up to 6144 wide. */
+static inline void m5_wr_read_rms3_wide_body(
+        constant ds4_metal_args_m5_wr_read_rms & args,
+        device const float *R,
+        device const float *read_logits,
+        device const float *norm_w,
+        device float       *out,
+        threadgroup float  *row,
+        threadgroup float  *smem,
+        uint t, uint tid) {
+    const uint E = args.n_embd;
+    device const float *Rt = R + (uint64_t)t * 3u * E;
+    device float *ot = out + (uint64_t)t * E;
+    float w[3];
+    for (uint k = 0; k < 3u; k++) w[k] = m5_sigmoid(read_logits[k]);
+    for (uint d = tid; d < E; d += 1024u) {
+        float acc = 0.0f;
+        for (uint k = 0; k < 3u; k++) acc += w[k] * Rt[(uint64_t)k * E + d];
+        row[d] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        float partial = 0.0f;
+        for (uint d = tid; d < E; d += 256u) partial += row[d] * row[d];
+        smem[tid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = rsqrt(smem[0] / (float)E + args.eps);
+    for (uint d = tid; d < E; d += 1024u) ot[d] = row[d] * inv * norm_w[d];
+}
+
+kernel void kernel_m5_wr_read_rms3_wide(
+        constant ds4_metal_args_m5_wr_read_rms & args,
+        device const float *R,
+        device const float *read_logits,
+        device const float *norm_w,
+        device float       *out,
+        uint t   [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float row[6144];
+    threadgroup float smem[256];
+    m5_wr_read_rms3_wide_body(args, R, read_logits, norm_w, out, row, smem, t, tid);
+}
+
+kernel void kernel_m5_wr_read_rms3_wide2(
+        constant ds4_metal_args_m5_wr_read_rms & args,
+        device const float *R,
+        device const float *read0,
+        device const float *norm0,
+        device float       *out0,
+        device const float *read1,
+        device const float *norm1,
+        device float       *out1,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint tid    [[thread_index_in_threadgroup]]) {
+    threadgroup float row[6144];
+    threadgroup float smem[256];
+    const bool b = tgpig.y != 0u;
+    m5_wr_read_rms3_wide_body(args, R, b ? read1 : read0, b ? norm1 : norm0, b ? out1 : out0,
+                              row, smem, tgpig.x, tid);
+}
+
 /* --- 3. Wide Residual Writer (with optional fused u0 + u1 add) ---------- */
 
 struct ds4_metal_args_m5_wr_write {

@@ -43598,6 +43598,8 @@ enum {
     M5_K_CAT2,
     M5_K_CONV1D_SILU3,
     M5_K_WR_READ_RMS2,
+    M5_K_WR_READ_RMS3_WIDE,
+    M5_K_WR_READ_RMS3_WIDE2,
     M5_K_COUNT
 };
 
@@ -43640,6 +43642,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_cat2",
     "kernel_m5_conv1d_silu3",
     "kernel_m5_wr_read_rms2",
+    "kernel_m5_wr_read_rms3_wide",
+    "kernel_m5_wr_read_rms3_wide2",
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
@@ -43724,6 +43728,18 @@ int ds4_gpu_m5_embed_replicate_tensor(
                        MTLSizeMake((n_embd + 255u) / 256u, n_tokens, 1), MTLSizeMake(256, 1, 1));
 }
 
+/* A decode row is one threadgroup, and 256 threads leave it waiting on
+ * memory. The wide kernels stride by 1024, so they need a pipeline that
+ * allows that many threads. */
+static bool m5_wr_read_wide_ok(int kernel, uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr) {
+    if (n_wr != 3u || n_tokens > 2u || n_embd < 1024u || n_embd > 6144u) return false;
+    if (!g_initialized && !ds4_gpu_init()) return false;
+    @autoreleasepool {
+        if (!g_m5_pipelines[kernel]) g_m5_pipelines[kernel] = ds4_gpu_get_pipeline(m5_kernel_names[kernel]);
+        return g_m5_pipelines[kernel] && g_m5_pipelines[kernel].maxTotalThreadsPerThreadgroup >= 1024u;
+    }
+}
+
 int ds4_gpu_m5_wr_read_rms2_tensor(
         ds4_gpu_tensor *out0, ds4_gpu_tensor *out1, const ds4_gpu_tensor *R,
         const void *model_map, uint64_t model_size,
@@ -43742,6 +43758,9 @@ int ds4_gpu_m5_wr_read_rms2_tensor(
         !qwen4_bind_tensor(&b[6], out1, ob, "m5 wr_read out")) {
         return 0;
     }
+    if (m5_wr_read_wide_ok(M5_K_WR_READ_RMS3_WIDE2, n_tokens, n_embd, n_wr))
+        return m5_dispatch(M5_K_WR_READ_RMS3_WIDE2, &args, sizeof(args), b, 7,
+                           MTLSizeMake(n_tokens, 2, 1), MTLSizeMake(1024, 1, 1));
     return m5_dispatch(M5_K_WR_READ_RMS2, &args, sizeof(args), b, 7,
                        MTLSizeMake(n_tokens, 2, 1), MTLSizeMake(256, 1, 1));
 }
@@ -43774,6 +43793,9 @@ int ds4_gpu_m5_wr_read_rms_tensor(
         !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * n_embd * sizeof(float), "m5 wr_read out")) {
         return 0;
     }
+    if (m5_wr_read_wide_ok(M5_K_WR_READ_RMS3_WIDE, n_tokens, n_embd, n_wr))
+        return m5_dispatch(M5_K_WR_READ_RMS3_WIDE, &args, sizeof(args), b, 4,
+                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(1024, 1, 1));
     const NSUInteger tg = n_embd >= 256u ? 256u : 128u;
     return m5_dispatch(M5_K_WR_READ_RMS, &args, sizeof(args), b, 4,
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(tg, 1, 1));
