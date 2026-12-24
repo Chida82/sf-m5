@@ -213,7 +213,8 @@ copies a GGUF into the repository.
 | `flash-balanced` | calibrated Q2_K | 147.41 GiB |
 | `flash-smallest` | IQ2_XXS up, Q2_K down | 133.75 GiB |
 
-Every file carries the MTP layer and the BF16 vision encoder.
+Every file carries the MTP layer and the BF16 vision encoder. `nano-steered` links
+a locally built file instead of downloading one (`com-steering/README.md`).
 
 ## Running
 
@@ -248,12 +249,15 @@ The steering options (`--dir-steering-file`, `--dir-steering-ffn`,
 StarForge child, but the Mistral 5 Metal graph does not apply them: a vector
 file is accepted and the output is unchanged. The steering hooks live in the
 DeepSeek V4 graph, which Mistral never runs; this is upstream's behaviour,
-not a cut made here.
+not a cut made here. Refusal steering for Nano is instead baked into a GGUF:
+see `com-steering/README.md`.
 
 ## Serving (sfctl)
 
-`sfctl/` runs the server as an on-demand launchd service on port 8914 with two
-variants, `m5-nano` and `m5-flash`, one at a time. See `sfctl/README.md`.
+`sfctl/` runs the server as an on-demand launchd service on port 8914 with three
+variants, one at a time: `m5-nano`, `m5-flash` and `m5-steered` (Nano with the
+refusal steering of `com-steering/` baked into the weights). All use MTP. See
+`sfctl/README.md`.
 
 ## Development and verification
 

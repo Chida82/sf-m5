@@ -65,6 +65,22 @@ python com-steering/patch_gguf.py apply \
 
 See `profiles/xylolabs-s130.json` for the machine-readable recipe.
 
+## Serve it
+
+The sfctl variant `m5-steered` serves this arm with MTP, on the same port as
+`m5-nano`. It runs from a copy outside the experiments (an APFS clone, no extra
+disk space), which `./download.sh nano-steered` checks and links:
+
+```
+mkdir -p ~/.sf/m5/models
+cp -c ~/.sf/m5/steering-eval/arms/xylolabs-s130.gguf \
+    ~/.sf/m5/models/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-xylolabs-s130.gguf
+./download.sh nano-steered
+```
+
+`download.sh` pins the SHA-256 of the evaluated file (`gguf_sha256` in the
+profile). A rebuild that differs is another file: evaluate it before changing the pin.
+
 ## Evaluate
 
 ```

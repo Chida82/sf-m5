@@ -166,7 +166,8 @@ If upstream renamed or split a `ds4_*` file: stop and ask a human.
 ## Serving (sfctl)
 
 `sfctl/sf-m5.conf` defines one on-demand launchd service on port `8914` with
-two variants, `m5-nano` (default) and `m5-flash`; one runs at a time. Read
+three variants, `m5-nano` (default), `m5-flash` and `m5-steered` (Nano with the
+`com-steering/` profile baked into its GGUF); one runs at a time. Read
 `sfctl/README.md` before `install`, `update` or `uninstall`, and never install
 or stop a service without the owner's go-ahead. Flash runs with
 `--ssd-streaming`: on a 128 GB Mac it does not fit in RAM.

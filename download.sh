@@ -32,6 +32,11 @@ Flash (422B, 24B active; needs --ssd-streaming below ~256 GB of RAM):
   flash-smallest   133.75 GiB. IQ2_XXS up, Q2_K down: 14 GiB less than
                    balanced with a small further loss in quality.
 
+Nano with refusal steering (local, not on the Hub):
+  nano-steered     54.49 GiB. nano-best with the xylolabs-s130 direction baked
+                   into the weights. Links ~/.sf/m5/models/<file>, built as in
+                   com-steering/README.md.
+
 Every file has the built-in MTP layer (--mtp) and the BF16 vision encoder.
 Only nano-best moves ./mistral5.gguf; run the others with -m gguf/<file>.
 Downloads resume through the Hugging Face CLI. DS4_GGUF_DIR defaults to
@@ -56,6 +61,8 @@ case "$1" in
                     EXPECTED_BYTES=158274979200; EXPECTED_SHA=83381daff64de58265787abe2f41cb5ce6aac0e5bd5daba342931fcb008ea470 ;;
     flash-smallest) REPO=$FLASH_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf
                     EXPECTED_BYTES=143609595264; EXPECTED_SHA=82751e3a9b1fb5b5f7520e633ebb6ec414adb2e40539d7017aecdfc0e2b7e5f6 ;;
+    nano-steered)   REPO=; FILE=NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-xylolabs-s130.gguf
+                    EXPECTED_BYTES=58510837120; EXPECTED_SHA=3b3d8c48dda9e063bdc8108e11863afccfe9fcfbe314b672e13ddb48756d35ed ;;
     -h|--help|help) usage; exit 0 ;;
     *) echo "Unknown component: $1" >&2; usage >&2; exit 1 ;;
 esac
@@ -93,6 +100,12 @@ OUT="$OUT_DIR/$FILE"
 if [ -L "$OUT" ] && [ -s "$OUT" ]; then
     verify "$OUT"
     echo "Already downloaded: $OUT -> $(readlink "$OUT")"
+elif [ -z "$REPO" ]; then
+    BUILT="$HOME/.sf/m5/models/$FILE"
+    [ -s "$BUILT" ] || { echo "Missing $BUILT: build it as in com-steering/README.md" >&2; exit 1; }
+    verify "$BUILT"
+    ln -sfn "$BUILT" "$OUT"
+    echo "Linked $OUT -> $BUILT"
 else
     HF=$(find_hf || true)
     [ -n "$HF" ] || {

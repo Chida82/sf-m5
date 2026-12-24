@@ -981,6 +981,7 @@ static const char *qwen4_35b_alias_suffix(const char *model) {
 static const char *mistral5_alias_suffix(const char *model) {
     static const char *const bases[] = {
         "mistral-5-nano",
+        "mistral-5-steered", /* sf: the id of the sfctl variant m5-steered (Nano, steered weights) */
         "mistral-5-flash",
         "mistral-5-mini",
     };
@@ -18265,6 +18266,9 @@ static void test_model_alias_thinking_controls(void) {
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-chat"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-reasoner"));
+    TEST_ASSERT(server_model_alias_known("mistral-5-steered"));
+    TEST_ASSERT(model_alias_disables_thinking("mistral-5-steered-chat"));
+    TEST_ASSERT(model_alias_enables_thinking("mistral-5-steered-reasoner"));
 }
 
 static void test_api_thinking_controls_parse(void) {

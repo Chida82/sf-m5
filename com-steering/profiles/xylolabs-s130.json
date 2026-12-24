@@ -11,6 +11,9 @@
   "active_blocks": "4..38 (35 blocks with a recovered direction)",
   "vector_npz": "spec-xylolabs-s130.npz",
   "diff_npz": "diff-xylolabs.npz",
+  "gguf": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-xylolabs-s130.gguf",
+  "gguf_sha256": "3b3d8c48dda9e063bdc8108e11863afccfe9fcfbe314b672e13ddb48756d35ed",
+  "sfctl_service": "m5-steered",
   "build": [
     "python com-steering/extract_diff.py Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored ~/.sf/m5/steering-eval/vectors/diff-xylolabs.npz",
     "python com-steering/patch_gguf.py spec-blocks ~/.sf/m5/steering-eval/vectors/diff-xylolabs.npz ~/.sf/m5/steering-eval/vectors/spec-xylolabs-s130.npz --s 1.30",

@@ -37,6 +37,9 @@ COMPONENTS = {
                        "82751e3a9b1fb5b5f7520e633ebb6ec414adb2e40539d7017aecdfc0e2b7e5f6"),
 }
 
+STEERED = "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-xylolabs-s130.gguf"
+STEERED_SHA = "3b3d8c48dda9e063bdc8108e11863afccfe9fcfbe314b672e13ddb48756d35ed"
+
 
 def payload(name):
     return (name + "\n").encode()
@@ -60,7 +63,12 @@ class DownloadTests(unittest.TestCase):
             self.assertIn(sha, text)
             text = text.replace(str(size), str(len(data)))
             text = text.replace(sha, hashlib.sha256(data).hexdigest())
-        self.script.write_text(text)
+        self.assertIn(STEERED_SHA, text)
+        text = text.replace(STEERED_SHA, hashlib.sha256(payload(STEERED)).hexdigest())
+        # Its size is nano-best's, already replaced above: give it its own.
+        head, tail = text.split(f"FILE={STEERED}")
+        tail = tail.replace(str(len(payload(NANO_BEST))), str(len(payload(STEERED))), 1)
+        self.script.write_text(f"{head}FILE={STEERED}{tail}")
         repos = {name: repo for repo, name, _, _ in COMPONENTS.values()}
         hf = self.bin / "hf"
         hf.write_text("""#!/usr/bin/env python3
@@ -142,6 +150,18 @@ else:
 
     def test_other_components_create_no_default_link(self):
         self.assertIn("-m ", self.run_download("nano-smallest"))
+        self.assertFalse((self.root / LINK).exists())
+
+    def test_local_steered_model_is_verified_and_linked(self):
+        self.assertIn("com-steering/README.md", self.run_download("nano-steered", ok=False))
+        built = self.root / "home/.sf/m5/models" / STEERED
+        built.parent.mkdir(parents=True)
+        built.write_bytes(b"x" * len(payload(STEERED)))
+        self.assertIn("Checksum mismatch", self.run_download("nano-steered", ok=False))
+        self.assertFalse((self.out / STEERED).is_symlink())
+        built.write_bytes(payload(STEERED))
+        self.run_download("nano-steered")
+        self.assertEqual((self.out / STEERED).resolve(), built.resolve())
         self.assertFalse((self.root / LINK).exists())
 
     def test_help_and_invalid_target(self):
