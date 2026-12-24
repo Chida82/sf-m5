@@ -1,0 +1,70 @@
+sweep flash 2048               ds4    171.3  sf    185.3    +8.2%   ds4 runs 167.7 174.8  sf runs 185.4 185.2
+sweep flash 4096               ds4    240.8  sf    289.0   +20.0%   ds4 runs 240.7 240.8  sf runs 289.6 288.4
+sweep flash 8192               ds4    261.9  sf    332.2   +26.8%   ds4 runs 261.7 262.1  sf runs 333.0 331.5
+sweep flash 16384              ds4    260.8  sf    358.7   +37.5%   ds4 runs 260.7 261.0  sf runs 359.0 358.5
+sweep flash 32768              ds4    252.7  sf    351.8   +39.2%   ds4 runs 253.1 252.3  sf runs 351.5 352.1
+sweep nano 2048                ds4   1232.8  sf   1710.0   +38.7%   ds4 runs 1236.5 1233.2 1231.7 1229.7  sf runs 1709.8 1707.9 1712.4 1709.8
+sweep nano 4096                ds4   1151.2  sf   1632.8   +41.8%   ds4 runs 1170.9 1152.7 1143.5 1137.6  sf runs 1645.8 1640.9 1621.2 1623.2
+sweep nano 8192                ds4   1119.5  sf   1589.2   +41.9%   ds4 runs 1172.1 1103.1 1099.8 1103.2  sf runs 1640.2 1570.8 1573.2 1572.5
+sweep nano 16384               ds4   1096.7  sf   1511.1   +37.8%   ds4 runs 1138.4 1079.8 1082.9 1085.6  sf runs 1546.4 1497.1 1498.7 1502.0
+sweep nano 32768               ds4   1056.7  sf   1456.3   +37.8%   ds4 runs 1068.0 1051.8 1056.7 1050.3  sf runs 1474.8 1452.1 1452.3 1446.1
+cli flash_code_mtp prefill     ds4      6.2  sf      6.3    +1.1%   ds4 runs 6.2 6.2  sf runs 6.3 6.2
+cli flash_code_mtp gen         ds4     13.5  sf     13.9    +2.7%   ds4 runs 13.6 13.5  sf runs 13.9 13.9
+cli flash_code_mtp tokens      ds4     29.0  sf     29.0    +0.0%   ds4 runs 29.0 29.0  sf runs 29.0 29.0
+cli flash_code_plain prefill   ds4      6.2  sf      6.3    +0.7%   ds4 runs 6.3 6.2  sf runs 6.3 6.2
+cli flash_code_plain gen       ds4     13.5  sf     14.0    +4.1%   ds4 runs 13.5 13.5  sf runs 14.0 14.1
+cli flash_code_plain tokens    ds4     29.0  sf     29.0    +0.0%   ds4 runs 29.0 29.0  sf runs 29.0 29.0
+cli flash_ctx2k prefill        ds4    153.5  sf    161.8    +5.4%   ds4 runs 152.3 154.7  sf runs 161.9 161.7
+cli flash_ctx2k gen            ds4     14.1  sf     15.1    +7.0%   ds4 runs 14.2 14.1  sf runs 15.1 15.2
+cli flash_ctx2k tokens         ds4   1843.0  sf   1843.0    +0.0%   ds4 runs 1843.0 1843.0  sf runs 1843.0 1843.0
+cli flash_ctx8k prefill        ds4    235.1  sf    284.8   +21.1%   ds4 runs 236.5 233.8  sf runs 286.0 283.6
+cli flash_ctx8k gen            ds4     13.8  sf     14.6    +5.7%   ds4 runs 13.8 13.8  sf runs 14.6 14.6
+cli flash_ctx8k tokens         ds4   7346.0  sf   7346.0    +0.0%   ds4 runs 7346.0 7346.0  sf runs 7346.0 7346.0
+cli nano_code_mtp prefill      ds4    217.6  sf    237.7    +9.2%   ds4 runs 217.3 217.9  sf runs 237.1 238.3
+cli nano_code_mtp gen          ds4     80.7  sf     94.4   +16.9%   ds4 runs 80.7 80.7  sf runs 94.4 94.3
+cli nano_code_mtp tokens       ds4     29.0  sf     29.0    +0.0%   ds4 runs 29.0 29.0  sf runs 29.0 29.0
+cli nano_code_plain prefill    ds4    212.9  sf    234.4   +10.1%   ds4 runs 212.6 213.1  sf runs 234.0 234.8
+cli nano_code_plain gen        ds4     69.7  sf     78.3   +12.4%   ds4 runs 69.6 69.8  sf runs 78.3 78.3
+cli nano_code_plain tokens     ds4     29.0  sf     29.0    +0.0%   ds4 runs 29.0 29.0  sf runs 29.0 29.0
+cli nano_ctx120k prefill       ds4    956.0  sf   1331.6   +39.3%   ds4 runs 939.4 972.6  sf runs 1332.1 1331.1
+cli nano_ctx120k gen           ds4     50.1  sf     69.0   +37.9%   ds4 runs 50.2 49.9  sf runs 69.5 68.5
+cli nano_ctx120k tokens        ds4 119385.0  sf 119385.0    +0.0%   ds4 runs 119385.0 119385.0  sf runs 119385.0 119385.0
+cli nano_ctx120k_mtp prefill   ds4    968.7  sf   1323.1   +36.6%   ds4 runs 970.4 966.9  sf runs 1323.0 1323.1
+cli nano_ctx120k_mtp gen       ds4     55.8  sf     79.0   +41.5%   ds4 runs 55.8 55.9  sf runs 79.5 78.6
+cli nano_ctx120k_mtp tokens    ds4 119385.0  sf 119385.0    +0.0%   ds4 runs 119385.0 119385.0  sf runs 119385.0 119385.0
+cli nano_ctx2k prefill         ds4   1114.2  sf   1573.8   +41.2%   ds4 runs 1116.6 1111.7  sf runs 1576.0 1571.5
+cli nano_ctx2k gen             ds4     68.5  sf     76.4   +11.6%   ds4 runs 68.6 68.3  sf runs 76.2 76.6
+cli nano_ctx2k tokens          ds4   1843.0  sf   1843.0    +0.0%   ds4 runs 1843.0 1843.0  sf runs 1843.0 1843.0
+cli nano_ctx32k prefill        ds4   1083.2  sf   1500.9   +38.6%   ds4 runs 1089.7 1076.7  sf runs 1494.1 1507.8
+cli nano_ctx32k gen            ds4     63.2  sf     73.1   +15.6%   ds4 runs 63.1 63.3  sf runs 73.2 73.0
+cli nano_ctx32k tokens         ds4  29599.0  sf  29599.0    +0.0%   ds4 runs 29599.0 29599.0  sf runs 29599.0 29599.0
+cli nano_ctx60k prefill        ds4    925.9  sf   1307.3   +41.2%   ds4 runs 892.4 959.4  sf runs 1302.8 1311.7
+cli nano_ctx60k gen            ds4     54.3  sf     67.6   +24.3%   ds4 runs 54.4 54.2  sf runs 67.8 67.4
+cli nano_ctx60k tokens         ds4  60080.0  sf  60080.0    +0.0%   ds4 runs 60080.0 60080.0  sf runs 60080.0 60080.0
+cli nano_ctx8k prefill         ds4   1131.6  sf   1586.6   +40.2%   ds4 runs 1134.5 1128.7  sf runs 1584.7 1588.6
+cli nano_ctx8k gen             ds4     66.8  sf     74.3   +11.1%   ds4 runs 66.8 66.8  sf runs 74.3 74.2
+cli nano_ctx8k tokens          ds4   7346.0  sf   7346.0    +0.0%   ds4 runs 7346.0 7346.0  sf runs 7346.0 7346.0
+cli nano_ctx8k_mtp prefill     ds4   1122.8  sf   1559.8   +38.9%   ds4 runs 1122.6 1122.9  sf runs 1567.8 1551.8
+cli nano_ctx8k_mtp gen         ds4     77.2  sf     89.5   +15.9%   ds4 runs 77.2 77.2  sf runs 89.7 89.3
+cli nano_ctx8k_mtp tokens      ds4   7346.0  sf   7346.0    +0.0%   ds4 runs 7346.0 7346.0  sf runs 7346.0 7346.0
+cli nano_prose_mtp prefill     ds4    183.1  sf    201.8   +10.2%   ds4 runs 183.3 182.9  sf runs 201.0 202.6
+cli nano_prose_mtp gen         ds4     79.7  sf     93.2   +16.9%   ds4 runs 79.7 79.6  sf runs 93.2 93.1
+cli nano_prose_mtp tokens      ds4     22.0  sf     22.0    +0.0%   ds4 runs 22.0 22.0  sf runs 22.0 22.0
+cli nano_prose_plain prefill   ds4    178.1  sf    196.7   +10.4%   ds4 runs 179.1 177.2  sf runs 196.8 196.5
+cli nano_prose_plain gen       ds4     69.6  sf     78.2   +12.2%   ds4 runs 69.7 69.6  sf runs 78.1 78.2
+cli nano_prose_plain tokens    ds4     22.0  sf     22.0    +0.0%   ds4 runs 22.0 22.0  sf runs 22.0 22.0
+text flash_code_mtp           distinct texts across all runs: 1 (ds4 1, sf 1)
+text flash_code_plain         distinct texts across all runs: 1 (ds4 1, sf 1)
+text flash_ctx2k              distinct texts across all runs: 1 (ds4 1, sf 1)
+text flash_ctx8k              distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_code_mtp            distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_code_plain          distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_ctx120k             distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_ctx120k_mtp         distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_ctx2k               distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_ctx32k              distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_ctx60k              distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_ctx8k               distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_ctx8k_mtp           distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_prose_mtp           distinct texts across all runs: 1 (ds4 1, sf 1)
+text nano_prose_plain         distinct texts across all runs: 1 (ds4 1, sf 1)

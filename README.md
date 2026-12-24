@@ -37,11 +37,10 @@ runs, which makes it cheap to try an idea, measure it and keep or drop it.
 Metal is the only GPU backend because the only hardware this fork is developed
 and tested on is an Apple M5 Max.
 
-The work so far has gone into Nano: its decode, its built-in MTP draft and
-its prefill. Flash shares every kernel with Nano, so it inherits whatever
-helps a shared kernel. Its SSD streaming path got its first two changes on
-2026-12-24 (see "Since then" below). None of it changed
-what the model writes: every speed-up keeps the output bit for bit identical
+Most of the work has gone into Nano: its decode, its built-in MTP draft, its
+prefill and its speed at long context. Flash shares every kernel with Nano, so
+it inherits whatever helps a shared kernel, and its SSD streaming path has two
+changes of its own. None of it changed what the model writes: every speed-up keeps the output bit for bit identical
 (see "Speed without changing the output" below).
 
 ## Speed
@@ -60,142 +59,109 @@ Same GGUF, same flags, upstream's own bench and CLI:
 
 | Measurement | ds4 t/s | sf t/s | sf vs ds4 |
 |---|---:|---:|---:|
-| *commit* | `dd23541` | `1aa61e3` | *+ is better* |
-| prefill, first 2048 tokens | 1230.8 | 1383.4 | +12.4% |
-| prefill, +2048 to context 4096 | 1159.0 | 1283.0 | +10.7% |
-| prefill, +4096 to context 8192 | 1128.9 | 1236.8 | +9.6% |
-| prefill, +8192 to context 16384 | 1085.1 | 1196.6 | +10.3% |
-| prefill, +16384 to context 32768 | 1048.6 | 1151.9 | +9.9% |
-| decode after a 1,843-token prompt | 68.6 | 74.8 | +9.1% |
-| decode after a 7,346-token prompt | 67.0 | 73.0 | +8.9% |
-| decode after a 29,599-token prompt | 63.5 | 68.7 | +8.1% |
-| short code prompt, decode | 69.8 | 76.5 | +9.5% |
-| short code prompt, decode with `--mtp` | 81.0 | 92.4 | +14.2% |
-| short prose prompt, decode | 69.9 | 76.5 | +9.4% |
-| short prose prompt, decode with `--mtp` | 80.0 | 91.3 | +14.1% |
+| *commit* | `dd23541` | `4ac0e84` | *+ is better* |
+| prefill, first 2048 tokens | 1232.8 | 1710.0 | +38.7% |
+| prefill, +2048 to context 4096 | 1151.2 | 1632.8 | +41.8% |
+| prefill, +4096 to context 8192 | 1119.5 | 1589.2 | +41.9% |
+| prefill, +8192 to context 16384 | 1096.7 | 1511.1 | +37.8% |
+| prefill, +16384 to context 32768 | 1056.7 | 1456.3 | +37.8% |
+| prefill of a 119,385-token prompt | 956.0 | 1331.6 | +39.3% |
+| decode after a 1,843-token prompt | 68.5 | 76.4 | +11.6% |
+| decode after a 7,346-token prompt | 66.8 | 74.3 | +11.1% |
+| decode after a 7,346-token prompt with `--mtp` | 77.2 | 89.5 | +15.9% |
+| decode after a 29,599-token prompt | 63.2 | 73.1 | +15.6% |
+| decode after a 60,080-token prompt | 54.3 | 67.6 | +24.3% |
+| decode after a 119,385-token prompt | 50.1 | 69.0 | +37.9% |
+| decode after a 119,385-token prompt with `--mtp` | 55.8 | 79.0 | +41.5% |
+| short code prompt, decode | 69.7 | 78.3 | +12.4% |
+| short code prompt, decode with `--mtp` | 80.7 | 94.4 | +16.9% |
+| short prose prompt, decode | 69.6 | 78.2 | +12.2% |
+| short prose prompt, decode with `--mtp` | 79.7 | 93.2 | +16.9% |
 
-Where it comes from:
-- **Prefill, about +10%.** The MoE router of every layer is an F32
-  3072x512 matrix. ds4 reads it once per token; here one launch keeps a block
-  of the matrix in registers and walks 64 tokens through it (`70` in
-  `openspec/changes/archive`). The router went from 6.4 to 1.2 ms per layer
-  on a 2048-token chunk. The routed experts, about half of the prefill, run
-  as in ds4 in this comparison; `86` has since replaced their kernel.
-- **Decode, about +9%.** Fewer launches and fewer passes over memory per
-  token: the q, k and v convolutions of the gated delta layers in one launch,
-  the MoE shortcut and the mixer residual read in one launch, the wide
-  residual kept in registers, the command buffer committed every fourth layer,
-  and a cheaper sampler (top-k walk, min-p short list).
-- **MTP, about +14%.** On top of the decode gains, the draft scores only the
-  first 131072 vocabulary rows for its argmax, and the MTP predictor cache is
-  filled during prefill instead of after it.
+Where it comes from (numbers in brackets are changes in
+`openspec/changes/archive`):
+- **Prefill, about +40%.** The routed experts, about half of the prefill,
+  build their operands in SIMD-group registers, and attention reads each K/V
+  row once for four heads (`86`). The MoE router, an F32 3072x512 matrix in
+  every layer, is read once for 64 tokens instead of once per token (`70`).
+- **Decode, +11-12% up to 8K tokens.** Fewer launches and fewer passes over
+  memory per token: the q, k and v convolutions of the gated delta layers in
+  one launch, the MoE shortcut and the mixer residual read in one launch, the
+  residual read with 1024 threads (`94`), the command buffer committed every
+  fourth layer, and a cheaper sampler (top-k walk, min-p short list). Below
+  2048 tokens the unused queries of the sparse attention index are skipped
+  (`96`).
+- **Long context, up to +38%.** The sparse attention index scores every past
+  token for each new one, so its cost grows with the context. Scoring and
+  top-k now use the whole GPU (`88`).
+- **MTP, +16-17%, and +42% at 119K tokens.** On top of the decode gains, the
+  draft scores only the first 131072 vocabulary rows for its argmax, and the
+  MTP predictor cache is filled during prefill instead of after it.
 
-Short prompts (22-29 tokens) prefill at the same speed in both builds: a
-prompt that short is launch-bound, and none of the changes above touch it.
-
-### Flash, against ds4 (not optimized yet)
-
-**Flash has not been optimized in this fork.** The numbers below show only
-what it gets for free from kernels it shares with Nano. Its SSD streaming
-path, which decides most of its speed on a 128 GB Mac, is upstream's,
-unchanged: expert reads, the expert cache and its prefetch have not been
-worked on yet.
+### Flash, against ds4
 
 | Measurement | ds4 t/s | sf t/s | sf vs ds4 |
 |---|---:|---:|---:|
-| *commit* | `dd23541` | `1aa61e3` | *+ is better* |
-| prefill, first 2048 tokens | 171.7 | 178.4 | +3.9% |
-| prefill, +2048 to context 4096 | 239.0 | 250.6 | +4.9% |
-| prefill, +4096 to context 8192 | 255.8 | 269.5 | +5.3% |
-| prefill, +8192 to context 16384 | 258.3 | 267.2 | +3.4% |
-| prefill, +16384 to context 32768 | 249.7 | 259.9 | +4.1% |
-| decode after a 1,843-token prompt | 14.2 | 14.2 | +0.1% |
-| decode after a 7,346-token prompt | 13.9 | 13.9 | -0.1% |
-| short code prompt, decode | 13.5 | 13.5 | +0.1% |
-| short code prompt, decode with `--mtp` | 13.6 | 14.1 | +4.2% |
+| *commit* | `dd23541` | `4ac0e84` | *+ is better* |
+| prefill, first 2048 tokens | 171.3 | 185.3 | +8.2% |
+| prefill, +2048 to context 4096 | 240.8 | 289.0 | +20.0% |
+| prefill, +4096 to context 8192 | 261.9 | 332.2 | +26.8% |
+| prefill, +8192 to context 16384 | 260.8 | 358.7 | +37.5% |
+| prefill, +16384 to context 32768 | 252.7 | 351.8 | +39.2% |
+| decode after a 1,843-token prompt | 14.1 | 15.1 | +7.0% |
+| decode after a 7,346-token prompt | 13.8 | 14.6 | +5.7% |
+| short code prompt, decode | 13.5 | 14.0 | +4.1% |
+| short code prompt, decode with `--mtp` | 13.5 | 13.9 | +2.7% |
 
-The router change carries over to prefill (10.5 to 5.1 ms per layer on
-Flash's 5632x512 router), worth 3-5% because the rest of a Flash prefill
-waits on expert reads. Plain decode is flat: one token at a time, Flash
-spends its time reading missing experts from the SSD, and the per-token GPU
-work that the Nano changes shave is hidden behind those reads. MTP gains 4%
-from the cheaper draft. Making SSD streaming faster is the open work for
-Flash.
+- **Prefill.** Flash gets the kernels of Nano's prefill. When a prompt adds
+  8192 tokens or more, as in the last two prefill rows, two chunks run at each
+  layer before the next one, so fewer experts are read twice from the SSD
+  (`92`).
+- **Decode.** The GPU keeps working while the CPU waits for the router (`90`),
+  and the residual is read with 1024 threads (`94`). Most of the time still
+  goes into reading missing experts from the SSD, which hides much of what the
+  shared kernels save.
+- **MTP** brings nothing on the short code prompt: 13.9 tokens/s with it, 14.0
+  without. Other prompts were not compared here.
+- Reading experts one layer early was tried and was slower (`102`).
 
-### Since then (2026-12-24)
+### Memory for the context
 
-The tables above compare `1aa61e3` with ds4. This one compares `main`
-`e23f967` with the changes `80` to `92` in `openspec/changes/archive`, most of
-them ports of open upstream pull requests. Bench on *I Promessi Sposi*, tokens/s,
-A B B A:
+The attention caches start at 8192 tokens, double when the conversation needs
+it and shrink when a new one starts (`98`). With `--ctx 262144`, Nano's process
+memory after a 1500-token prompt, model not included, went from 6.65 to 1.20
+GiB. A conversation that fills the context still needs all of it.
 
-| Measurement | before | after | change |
-|---|---:|---:|---:|
-| Nano prefill, first 2048 tokens | 1369.5 | 1685.1 | +23.0% |
-| Nano prefill, +6144 to context 8192 | 1229.4 | 1543.0 | +25.5% |
-| Nano prefill, +24576 to context 32768 | 1130.5 | 1424.8 | +26.0% |
-| Nano decode at 2048 | 73.4 | 73.4 | +0.1% |
-| Nano decode at 32768 | 67.7 | 71.3 | +5.3% |
-| Nano decode at 65536 (index kernels only) | 60.2 | 68.3 | +13.4% |
-| Nano decode at 131072 (index kernels only) | 50.8 | 66.0 | +29.8% |
-| Nano decode at 131072 with `--mtp` | 60.1 | 78.7 | +31.0% |
-| Flash prefill, first 2048 tokens | 168.8 | 181.9 | +7.7% |
-| Flash prefill, +8192 to context 10240 | 261.4 | 341.8 | +30.8% |
-| Flash prefill, +8192 to context 18432 | 256.8 | 339.9 | +32.4% |
-| Flash decode at 2048 | 15.9 | 17.3 | +8.9% |
-| Flash decode at 18432 | 16.2 | 17.7 | +9.4% |
-
-Decode rows are plain unless marked; the `--mtp` row is one run of 256 tokens
-per build. With `--mtp`, Flash gains about 1% from the router overlap.
-
-- **Prefill:** the routed experts build their operands in SIMD-group registers
-  (`86`), and attention reads each K/V row once for four heads.
-- **Long context:** scoring and top-k of the sparse attention index use the
-  whole GPU at decode (`88`).
-- **Flash:** the GPU keeps working while the CPU waits for the router (`90`),
-  and two prefill chunks run at each layer before the next, so fewer experts
-  are read twice (`92`).
-
-Changes `94` to `98` came after that table. On Nano, medians of four runs per
-build with `--ctx 262144`, same logits:
-
-| Measurement | before | after | change |
-|---|---:|---:|---:|
-| Nano decode at 1500, tokens/s | 75.3 | 77.0 | +2.3% |
-| Nano decode at 1500 with `--mtp`, tokens/s | 107.6 | 110.2 | +2.4% |
-| Nano decode at 12000, tokens/s | 72.3 | 73.3 | +1.4% |
-| Nano decode at 12000 with `--mtp`, tokens/s | 97.3 | 98.7 | +1.4% |
-| Process memory after a 1500-token prompt, GiB | 6.65 | 1.20 | -5.45 |
-
-The residual is read with 1024 threads (`94`), index queries are skipped while
-attention still reads every key (`96`), and the attention caches grow with the
-conversation instead of taking the full `--ctx` at once, and shrink again when a
-new one starts (`98`).
+Each doubling copies the caches once. The token that crosses 65536 took about
+0.2 s and the one that crosses 131072 about 0.3 s; the other tokens are not
+affected. The decode rows above do not cross a doubling.
 
 ### How it was measured
 
-On 2026-12-21, ds4 at the merge-base `dd23541` against this child at `main`
-`1aa61e3`, both built with `make`:
-- The prefill rows use the bench (`ds4-bench`, `sf-m5-bench`) on *I Promessi
-  Sposi*, with frontiers from 2048 to 32768 doubling and `--gen-tokens 0`.
-  Each row is the speed of the tokens added since the previous frontier.
-- The decode rows use the CLI (`--nothink --temp 0 -n 256 --ctx 40960`):
-  the first 6.8, 27 and 108 KB of the same text as prompts, and two short
-  prompts, an LRU cache in C for code and a B-tree explanation for prose. The
-  rows give the CLI's own generation speed.
-- Runs alternate ds4, sf, sf, ds4. Nano's prefill rows are the mean of four
-  runs per build, every other row the mean of two. A build's runs agreed
-  within 5% on every prefill row and within 1% on every decode row.
+On 2026-12-24, ds4 at the merge-base `dd23541` against this child at `main`
+`4ac0e84`, both built with `make`:
+- The prefill rows up to 32768 use the bench (`ds4-bench`, `sf-m5-bench`) on
+  *I Promessi Sposi*, with frontiers from 2048 to 32768 doubling and
+  `--gen-tokens 0`. Each row is the speed of the tokens added since the
+  previous frontier.
+- The decode rows use the CLI (`--nothink --temp 0 -n 256 --ctx 40960`, and
+  `--ctx 140000` for the two longest prompts): the first 6.8, 27, 108, 219 and
+  438 KB of the same text as prompts, and two short prompts, an LRU cache in C
+  for code and a B-tree explanation for prose. The rows give the CLI's own
+  speed. The 119,385-token prefill row comes from the same runs.
+- Runs alternate ds4, sf, sf, ds4. Nano's prefill rows up to 32768 are the
+  mean of four runs per build, every other row the mean of two. A build's runs
+  agreed within 7% on every prefill row and within 2% on every decode row.
 - `fanboost` was running with its thermal protection active, so the fans go
   to full speed above 85 °C and back to Apple's curve below 75 °C, as in the
-  other StarForge children. Runs followed each other with no cool-down;
-  each started with the chip at 70-101 °C.
+  other StarForge children. Runs followed each other with no cool-down; after
+  the first, each started with the chip at 79-101 °C.
 - The generated text of every CLI run is identical between ds4 and this
   child, with and without `--mtp`.
 
 The bench CSVs, the summary and the starting temperatures are in
-`speed-bench/readme-20261221`. `docs/PERFORMANCE.md` gives the bench
-commands.
+`speed-bench/readme-20261224`; `first-token-pause` holds the two runs that
+timed the doublings. `docs/PERFORMANCE.md` gives the bench commands.
 
 ## Speed without changing the output
 
