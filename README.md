@@ -156,6 +156,22 @@ per build. With `--mtp`, Flash gains about 1% from the router overlap.
   and two prefill chunks run at each layer before the next, so fewer experts
   are read twice (`92`).
 
+Changes `94` to `98` came after that table. On Nano, medians of four runs per
+build with `--ctx 262144`, same logits:
+
+| Measurement | before | after | change |
+|---|---:|---:|---:|
+| Nano decode at 1500, tokens/s | 75.3 | 77.0 | +2.3% |
+| Nano decode at 1500 with `--mtp`, tokens/s | 107.6 | 110.2 | +2.4% |
+| Nano decode at 12000, tokens/s | 72.3 | 73.3 | +1.4% |
+| Nano decode at 12000 with `--mtp`, tokens/s | 97.3 | 98.7 | +1.4% |
+| Process memory after a 1500-token prompt, GiB | 6.65 | 1.20 | -5.45 |
+
+The residual is read with 1024 threads (`94`), index queries are skipped while
+attention still reads every key (`96`), and the attention caches grow with the
+conversation instead of taking the full `--ctx` at once, and shrink again when a
+new one starts (`98`).
+
 ### How it was measured
 
 On 2026-12-21, ds4 at the merge-base `dd23541` against this child at `main`
