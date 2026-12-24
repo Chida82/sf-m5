@@ -104,3 +104,8 @@ timeline of the 2- to 8-way splits moved between 15.0 and 16.6 ms on the
 same setting as the machine warmed: none is a measurable gain. The
 double-buffered weight tile (step 2) was not built, since the weight
 stage is not the bound. Nothing lands.
+
+**Superseded on 2026-12-24** by `86-prefill-register-experts`: building the
+operands in SIMD-group registers, with no threadgroup memory and no barriers,
+gives +14% to +20% prefill with identical logits. The bound was the staging,
+not the products.
