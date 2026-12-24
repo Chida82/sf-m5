@@ -60,9 +60,22 @@ build with the index kernels switched off (A) and on (B), order A B B A:
 
 Prefill does not use these kernels. 48-step logprobs and 160 tokens with
 `--mtp` are byte-identical to `main` after prompts of about 20k and 64k
-tokens. `--mtp` was checked for identity at length, not timed. The index share
-of a token was not profiled: the fall from 71 to 50 tokens/s was already far
-beyond the 5% stop rule.
+tokens.
+
+Baseline and index share, measured after the port on `e23f967` and on the final
+build. The share is the extra time per token when the index runs twice, which
+leaves the output unchanged. `--mtp` rows cover 256 tokens in one session:
+
+| Context | Index share, `main` | Index share, final | `--mtp`, `main` | `--mtp`, final | Change |
+|---|---|---|---|---|---|
+| 2048 | not run | not run | 67.9 | 69.0 | +1.6% |
+| 32768 | 5.7% | 2.6% | 81.0 | 84.3 | +4.2% |
+| 65536 | 16.3% | 3.4% | 56.7 | 65.5 | **+15.6%** |
+| 131072 | 28.8% | about 5% | 60.1 | 78.7 | **+31.0%** |
+
+Both builds emit the same tokens in the same number of MTP cycles. All three
+lengths pass the 5% stop rule. `--mtp` speeds differ between lengths because
+the text, and so the draft acceptance, differs.
 
 `test_metal_m5_dsa_exact` checks scores and ordered positions against an
 exact integer reference, ties and zeros included.

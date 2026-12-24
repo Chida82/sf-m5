@@ -6,8 +6,8 @@
 
 ## 2. Port
 
-- [ ] 2.1 Add the mark and wait calls and the overlapped path behind a temporary switch; verify a failed command buffer still reports an error
-- [ ] 2.2 Compare greedy logprobs, plain and `--mtp`, with a cold and a warm expert cache; verify they are byte-identical to `main`
+- [x] 2.1 Add the mark and wait calls and the overlapped path behind a temporary switch; verify a failed command buffer still reports an error
+- [x] 2.2 Compare greedy logprobs, plain and `--mtp`, with a cold and a warm expert cache; verify they are byte-identical to `main`
 
 ## 3. Measure and close
 

@@ -125,8 +125,8 @@ Flash.
 ### Since then (2026-12-24)
 
 The tables above compare `1aa61e3` with ds4. This one compares `main`
-`e23f967` with the changes `80` to `92` in `openspec/changes`, most of them
-ports of open upstream pull requests. Bench on *I Promessi Sposi*, tokens/s,
+`e23f967` with the changes `80` to `92` in `openspec/changes/archive`, most of
+them ports of open upstream pull requests. Bench on *I Promessi Sposi*, tokens/s,
 A B B A:
 
 | Measurement | before | after | change |
@@ -138,14 +138,15 @@ A B B A:
 | Nano decode at 32768 | 67.7 | 71.3 | +5.3% |
 | Nano decode at 65536 (index kernels only) | 60.2 | 68.3 | +13.4% |
 | Nano decode at 131072 (index kernels only) | 50.8 | 66.0 | +29.8% |
+| Nano decode at 131072 with `--mtp` | 60.1 | 78.7 | +31.0% |
 | Flash prefill, first 2048 tokens | 168.8 | 181.9 | +7.7% |
 | Flash prefill, +8192 to context 10240 | 261.4 | 341.8 | +30.8% |
 | Flash prefill, +8192 to context 18432 | 256.8 | 339.9 | +32.4% |
 | Flash decode at 2048 | 15.9 | 17.3 | +8.9% |
 | Flash decode at 18432 | 16.2 | 17.7 | +9.4% |
 
-Decode rows are plain. With `--mtp`, Flash gains about 1% from the router
-overlap.
+Decode rows are plain unless marked; the `--mtp` row is one run of 256 tokens
+per build. With `--mtp`, Flash gains about 1% from the router overlap.
 
 - **Prefill:** the routed experts build their operands in SIMD-group registers
   (`86`), and attention reads each K/V row once for four heads.

@@ -44,3 +44,8 @@ Parked by the owner on 2026-12-21. When it is picked up:
   documents that `start` checks fanboost when the config asks for boost.
 - Code reached only under `--boost` for the rounding levers, so the
   default path keeps its bitwise gate.
+
+## Closed (2026-12-24)
+
+Archived by owner decision, never started. Nothing of it is in the code. To
+pick it up, open a new change from this text.

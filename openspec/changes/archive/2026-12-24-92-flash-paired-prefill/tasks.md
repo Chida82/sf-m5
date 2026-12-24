@@ -7,7 +7,7 @@
 ## 2. Port
 
 - [x] 2.1 Port the paired layer loop and the retention change behind the switch; verify frontier logits are byte-identical to `main` at 4096, 8192 and a length with a short tail
-- [ ] 2.2 Prime the MTP cache for both chunks; verify draft acceptance equals the unpaired run
+- [x] 2.2 Prime the MTP cache for both chunks; verify draft acceptance equals the unpaired run
 - [x] 2.3 Cancel a request inside a pair and resume it; verify the resumed logits equal a fresh prefill
 
 ## 3. Measure and close

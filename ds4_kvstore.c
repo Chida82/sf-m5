@@ -678,8 +678,9 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
 }
 
 /* Where the text to evaluate starts after a visible-key match. A visible key
- * that ends with </s> sits over a session that stopped before evaluating it, so the suffix has to supply it. A kind of key that is built
- * without the </s> must not be able to end in this text. */
+ * that ends with </s> sits over a session that stopped before evaluating it,
+ * so the suffix has to supply it. A kind of key that is built without the </s>
+ * must not be able to end in this text. */
 size_t ds4_kvstore_visible_suffix_offset(const char *text, size_t key_len) {
     const size_t n = sizeof("</s>") - 1;
     if (key_len >= n && !memcmp(text + key_len - n, "</s>", n)) {

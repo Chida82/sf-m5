@@ -2,7 +2,7 @@
 
 ## 1. Baseline
 
-- [ ] 1.1 Measure decode, plain and `--mtp`, at 32k, 64k and 128k on `main`, with the index share of a token; verify the table is in `proposal.md` and apply the 5% stop rule
+- [x] 1.1 Measure decode, plain and `--mtp`, at 32k, 64k and 128k on `main`, with the index share of a token; verify the table is in `proposal.md` and apply the 5% stop rule
 
 ## 2. Index
 

@@ -7,5 +7,5 @@
 
 ## 2. Check
 
-- [ ] 2.1 Run a two-turn chat without reasoning, live and after a restart with the disk cache; verify the session tokens equal the rendered prompt, `</s>` included
+- [x] 2.1 Run a two-turn chat without reasoning, live and after a restart with the disk cache; verify the session tokens equal the rendered prompt, `</s>` included
 - [x] 2.2 Run `make test` and `make test-mistral5`; verify the output names the tests that ran

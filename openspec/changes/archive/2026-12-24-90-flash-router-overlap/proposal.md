@@ -62,3 +62,11 @@ are identical within their mode.
 **The `--mtp` row misses the +2% rule of task 3.1.** The gain is small but the
 runs barely overlap. `sfctl` serves Flash with `--mtp`, so that is the figure
 that counts there. **Kept by owner decision, 2026-12-24**: small gain, same output.
+
+Full logits of every step are byte-identical to `e23f967` over 96 tokens after
+a 1,500-token prompt, plain and `--mtp`, on the first run of a process and on
+a second run with its expert cache warm.
+
+A router batch made to fail (a GPU wait on an event nobody signals, Nano under
+`--ssd-streaming`) is reported: Metal's timeout is printed, the decode returns
+an error at that position and the CLI exits with 1, plain and `--mtp`.

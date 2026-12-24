@@ -46,7 +46,14 @@ None.
 against a real server on the Mini: the second turn reuses the first one live
 and, after a restart, from the disk cache, with `</s>` evaluated.
 
-On Nano a two-turn chat gave the same answers before and after the change,
-live and after a restart. It does **not** prove the fix there: both builds
-reused the plain 2,048-token prefix, so the affected path was not taken. The
-proof is the Mini test.
+On Nano, short chats over `/v1/responses` and over `/v1/chat/completions` with
+reasoning, `--mtp`, a second turn live and a third after a restart. The trace
+shows the affected paths: `responses-visible`, `thinking-visible` and
+`disk-text`. Tokens evaluated after the reused session, Responses:
+
+| Turn | Before | After | `</s>[INST]...[/INST]` rendered |
+|---|---|---|---|
+| second, live | 12 | 13 | 13 |
+| third, from disk | 9 | 10 | 10 |
+
+The missing token was the `</s>`. The live chat turn went from 13 to 14.

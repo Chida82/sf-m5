@@ -28,3 +28,8 @@ every cycle. Probability of a net gain above +1%: about 35%. The verify
 path for three rows (GDP snapshots after the second row, two predictor
 cache entries to commit or roll back) is the largest code change of
 this set; it should wait until the kept changes have landed.
+
+## Closed (2026-12-24)
+
+Archived by owner decision after step 0. Step 1 was not built: the estimate
+above stands (about +1.5% overall, 35% odds of a net gain above +1%).
