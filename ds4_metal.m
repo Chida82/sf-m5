@@ -43547,9 +43547,11 @@ enum {
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
     M5_K_ATTN_PAIR,
+    M5_K_ATTN_QUAD,
     M5_K_ATTN_MERGE,
     M5_K_MOE_ROUTER,
     M5_K_EXPERT_MM,
+    M5_K_EXPERT_MM_REG,
     M5_K_MOE_UP_SQRELU,
     M5_K_MOE_DOWN_ACCUM,
     M5_K_MOE_UP_MXFP4,
@@ -43581,9 +43583,11 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_attn_pair",
+    "kernel_m5_attn_quad",
     "kernel_m5_attn_merge",
     "kernel_m5_moe_router",
     "kernel_m5_expert_mm",
+    "kernel_m5_expert_mm_reg",
     "kernel_m5_moe_experts_up_sqrelu",
     "kernel_m5_moe_experts_down_accum",
     "kernel_m5_moe_up_sqrelu_mxfp4",
@@ -43991,6 +43995,9 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
                m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
+    if (head_dim == 256 && n_kv_heads == 1 && n_heads % 4 == 0 && n_tokens >= 32)
+        return m5_dispatch(M5_K_ATTN_QUAD, &args, sizeof(args), b, 5,
+                           MTLSizeMake(n_heads / 4, n_tokens, 1), MTLSizeMake(256, 1, 1));
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
         return m5_dispatch(M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
                            MTLSizeMake(n_heads / 2, n_tokens, 1), MTLSizeMake(256, 1, 1));
@@ -44029,7 +44036,11 @@ int ds4_gpu_m5_expert_mm_tensor(
     const uint32_t stride = qwen4_expert_row_bytes(type, cols);
     const uint64_t bytes = (uint64_t)n_weights * rows * stride;
     const uint64_t pairs = (uint64_t)tokens * top_k;
-    const uint32_t tiles = tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
+    /* The MXFP4 kernel keeps its operands in registers. Its tiles are small,
+     * so split the busiest experts further. */
+    const bool reg = type == DS4_METAL_TENSOR_MXFP4;
+    const uint32_t split = (tokens + 127u) / 128u;
+    const uint32_t tiles = reg ? (split > 8u ? split : 8u) : tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
         uint32_t tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
         float clamp;
@@ -44043,6 +44054,9 @@ int ds4_gpu_m5_expert_mm_tensor(
         !(pool ? qwen4_bind_tensor(&b[4], pool, bytes, "m5 pool") :
                  qwen4_bind_weight(&b[4], map, size, offset, bytes, "m5 weights")) ||
         !qwen4_bind_tensor(&b[5], out, pairs * rows * 4, "m5 output")) return 0;
+    if (reg)
+        return m5_dispatch(M5_K_EXPERT_MM_REG, &args, sizeof(args), b, 6,
+                           MTLSizeMake((rows + 127u) / 128u, ne, tiles), MTLSizeMake(128, 1, 1));
     return m5_dispatch(M5_K_EXPERT_MM, &args, sizeof(args), b, 6,
                        MTLSizeMake(rows / 32u, ne, tiles), MTLSizeMake(128, 1, 1));
 }
