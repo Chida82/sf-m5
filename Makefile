@@ -396,7 +396,7 @@ test-download-model:
 	python3 tests/test_model_download.py
 
 .PHONY: test-mistral5
-test-mistral5: $(BIN)
+test-mistral5: $(BIN) $(BIN)-server
 	$(MAKE) -C gguf-tools quants-shared
 	python3 tests/test_mistral5_parity.py
 

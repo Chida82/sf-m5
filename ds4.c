@@ -26042,6 +26042,8 @@ typedef struct {
     ds4_gpu_tensor *mtp_snap_gdp_k_hist[DS4_MAX_LAYER];
     ds4_gpu_tensor *mtp_snap_gdp_v_hist[DS4_MAX_LAYER];
     bool            mtp_state_swapped;
+    bool            mtp_pair_valid;
+    uint32_t        mtp_pair_first_pos;
     uint32_t        mtp_h_rows;
 } ds4_m5_gpu_graph;
 
@@ -27365,6 +27367,7 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
     }
     uint8_t *buf = gpu_ok ? xmalloc(DS4_SESSION_IO_CHUNK) : NULL;
     ds4_m5_gpu_graph *g = &s->m5_graph;
+    g->mtp_pair_valid = false;
 #endif
     mistral5_ref_state *st = &s->m5_state;
     const uint64_t qk_dim = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
@@ -29815,6 +29818,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
 
 static void m5_graph_reset(ds4_m5_gpu_graph *g) {
     if (!g) return;
+    g->mtp_pair_valid = false;
     const uint64_t qk_dim = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
     const uint64_t v_dim = (uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_v_head_dim;
     const uint64_t nh = g_ds4_m5.gdp_num_householder;
@@ -30122,6 +30126,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     if (!g || n_tokens == 0 || n_tokens > g->cap_tokens || g->pos + n_tokens > g->ctx_cap) return false;
     if (all_logits && n_tokens > g->logit_rows_cap) return false;
 
+    g->mtp_pair_valid = false;
     const char *calib = n_tokens > 2 ? getenv("DS4_M5_CALIBRATE_DIR") : NULL;
     const uint32_t T = n_tokens;
     const uint32_t pos0 = g->pos;
@@ -30240,8 +30245,9 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
          * eliminates the full R_in tensor copy AND allows --ssd-streaming to
          * overlap parallel NVMe expert loads with the entire Mixer + Shared Expert! */
         /* The mixer reads the same R as the shortcut MoE: one launch for both
-         * when nothing between them writes normed. */
-        const bool mix_read_done = is_moe && ds4_m5_has_mixer(il) && T <= 2u &&
+         * when nothing between them writes normed. The kernel needs 256 columns,
+         * more than the test Minis have. */
+        const bool mix_read_done = is_moe && ds4_m5_has_mixer(il) && T <= 2u && E >= 256u &&
                                    !predict && !(calib && *calib) && !g->ssd_streaming;
         if (is_moe) {
             if (mix_read_done) {
@@ -30519,9 +30525,7 @@ static bool m5_graph_forward_tokens(ds4_m5_gpu_graph *g, const ds4_model *m, con
     return m5_graph_forward_tokens_ex(g, m, w, tokens, n_tokens, all_logits, logits_out, NULL);
 }
 
-/* Verification saves each recurrent buffer after token zero. On rejection
- * make those buffers live and reuse the discarded ones for the next snapshot.
- * There is no reason to copy a whole model's recurrent state back on the GPU. */
+/* Rejection and one-token rewind both keep the first verifier row. */
 static void m5_swap_state(ds4_gpu_tensor **live, ds4_gpu_tensor **saved) {
     ds4_gpu_tensor *tmp = *live;
     *live = *saved;
@@ -30537,6 +30541,9 @@ static void m5_graph_snap_restore(ds4_m5_gpu_graph *g) {
         m5_swap_state(&g->gdp_v_hist[il], &g->mtp_snap_gdp_v_hist[il]);
     }
     g->mtp_state_swapped = !g->mtp_state_swapped;
+    g->pos--;
+    g->mtp_h_rows = 1u;
+    g->mtp_pair_valid = false;
 }
 
 static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -36586,7 +36593,11 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
         if (ok) draft = (int)draft_i32;
     }
 #endif
-    if (!ok || draft < 0 || (uint32_t)draft >= V) {
+    /* A drafted stop token is never evaluated. Accepted, it would end the
+     * turn with the session one token too far: the caller rewinds to the
+     * token before it, and this session cannot step back; it would be
+     * rebuilt from its first token. */
+    if (!ok || draft < 0 || (uint32_t)draft >= V || ds4_token_is_stop(e, draft)) {
         if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
         accepted[0] = first_token;
         return 1;
@@ -36635,6 +36646,13 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
          * When MTP has its own Attention KV cache, advance mtp_kv by 1 for the
          * accepted intermediate (draft, h_pos) pair so MTP stays causally synced. */
         s->m5_mtp_accepted++;
+#ifndef DS4_NO_GPU
+        if (use_gpu) {
+            /* The predictor has its own cursor. Only the second update is speculative on rewind. */
+            s->m5_graph.mtp_pair_first_pos = s->m5_graph.mtp_pos;
+            s->m5_graph.mtp_pair_valid = true;
+        }
+#endif
         if (w->m5_mtp_attn_q) {
             if (use_cpu) {
                 mistral5_ref_mtp_predict(m, w, &s->m5_state, s->m5_state.last_h_prev, draft, NULL);
@@ -36668,8 +36686,6 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
     }
 #ifndef DS4_NO_GPU
     else if (use_gpu) {
-        s->m5_graph.pos = pos + 1u;
-        s->m5_graph.mtp_h_rows = 1u;
         m5_graph_snap_restore(&s->m5_graph);
         if (gpu_greedy) {
             s->m5_argmax_tok = (int)verify_argmax[0];
@@ -36879,6 +36895,21 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
     (void)s; (void)pos;
     return false;
 #else
+    if (s && s->m5_graph_ready) {
+        ds4_m5_gpu_graph *g = &s->m5_graph;
+        if (!s->checkpoint_valid || !g->mtp_pair_valid ||
+            g->pos != (uint32_t)s->checkpoint.len || pos != s->checkpoint.len - 1)
+            return false;
+        if (!ds4_gpu_tensor_read(g->logits, 0, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+            s->checkpoint_valid = false;
+            return false;
+        }
+        m5_graph_snap_restore(g);
+        g->mtp_pos = g->mtp_pair_first_pos;
+        s->m5_argmax_valid = false;
+        s->checkpoint.len = pos;
+        return true;
+    }
     return s && s->engine && pos >= 0 && dspark_rewind_recent(s, pos);
 #endif
 }
