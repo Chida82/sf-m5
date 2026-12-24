@@ -5487,12 +5487,62 @@ static void test_metal_m5_attn_quad_exact(void) {
 }
 #endif
 
+#if defined(__APPLE__)
+/* The last SwiGLU of the Mistral 5 image encoder goes above 65504, the half
+ * maximum. The tiled BF16 product must keep such activations finite. */
+static void test_metal_bf16_matmul_wide_activations(void) {
+    enum { IN = 128, OUT = 72, ROWS = 40 };
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t bytes = test_round_up_u64((uint64_t)OUT * IN * sizeof(uint16_t), page);
+    void *map = NULL;
+    TEST_ASSERT(posix_memalign(&map, (size_t)page, (size_t)bytes) == 0);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)ROWS * IN * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((uint64_t)ROWS * OUT * sizeof(float));
+    TEST_ASSERT(map && x && out);
+    if (map && x && out) {
+        uint16_t *w = map;
+        float *fx = ds4_gpu_tensor_contents(x);
+        memset(w, 0, (size_t)bytes);
+        /* Multiples of 1/64 up to 30/64 are exact in BF16. */
+        #define BF16_W(o, i) ((float)((int)(((o) * 11u + (i) * 13u) % 61u) - 30) / 64.0f)
+        for (uint32_t o = 0; o < OUT; o++)
+            for (uint32_t i = 0; i < IN; i++) {
+                const float v = BF16_W(o, i);
+                uint32_t bits;
+                memcpy(&bits, &v, sizeof(bits));
+                w[o * IN + i] = (uint16_t)(bits >> 16);
+            }
+        for (uint32_t t = 0; t < ROWS; t++)
+            for (uint32_t i = 0; i < IN; i++)
+                fx[t * IN + i] = (float)((int)((t * 7u + i * 17u) % 73u) - 36) * 1861.0f; /* up to 66996 */
+        TEST_ASSERT(ds4_gpu_set_model_map(map, bytes) != 0);
+        TEST_ASSERT(ds4_gpu_glm53_matmul_bf16(out, map, bytes, 0, IN, OUT, x, ROWS) != 0);
+        TEST_ASSERT(ds4_gpu_synchronize());
+        const float *got = ds4_gpu_tensor_contents(out);
+        uint32_t bad = 0;
+        for (uint32_t t = 0; t < ROWS; t++)
+            for (uint32_t o = 0; o < OUT; o++) {
+                double want = 0.0;
+                for (uint32_t i = 0; i < IN; i++) want += (double)BF16_W(o, i) * fx[t * IN + i];
+                bad += !(fabs((double)got[t * OUT + o] - want) <= 2.0);
+            }
+        #undef BF16_W
+        if (bad) fprintf(stderr, "ds4-test: BF16 matmul above the half range: %u of %u wrong\n", bad, ROWS * OUT);
+        TEST_ASSERT(bad == 0);
+    }
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(x);
+    free(map);
+}
+#endif
+
 static void test_metal_kernel_group(void) {
     test_metal_m5_attn_quad_exact();
     test_metal_m5_dsa_exact();
     test_metal_f32_token_tile_matvec_exact();
     test_metal_f16_matvec_fast_nr0_4();
     test_metal_f16_prefill_matmul();
+    test_metal_bf16_matmul_wide_activations();
     test_metal_q8_0_prefill_matmul();
     test_metal_pack_slot_rows_f32();
     test_metal_store_raw_kv_batch_wrap();

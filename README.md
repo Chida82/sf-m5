@@ -153,6 +153,12 @@ commands.
 identical.** No precision is traded for speed: no lower-precision KV cache, no
 approximate kernel, no route that changes a single logit.
 
+One bug fix is an exception, for prompts with images only: the image encoder
+now multiplies in F32, because a 16-bit float overflowed on some screenshots
+and the image was refused (`82-vision-f32-tiles`). Image embeddings differ from
+ds4 in their last bits, so an answer about an image can differ in wording.
+Text-only prompts are not affected.
+
 | Path | Guarantee |
 |---|---|
 | Prefill and decode | logits **byte-identical** to the build before each step, on prose and code prompts at frontiers up to 32768, plus greedy logprobs plain, with `--mtp` and with an image |
