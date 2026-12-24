@@ -30090,8 +30090,23 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
 static bool m5_tp_sum_partial(ds4_m5_gpu_graph *g, ds4_gpu_tensor *x,
                               uint32_t il, uint32_t T, uint32_t dim) {
     if (g->tp_world != 2u) return true;
-    (void)x; (void)il; (void)T; (void)dim;
-    return false;
+    const uint64_t count = (uint64_t)T * dim;
+    const uint64_t bytes = count * sizeof(float);
+    if (T == 1u && il < DS4_N_LAYER && dim <= DS4_N_EMBD && g->tp_out && g->tp_in) {
+        const uint32_t slot = il * DS4_TP_GATES_PER_LAYER;
+        if (!ds4_gpu_tensor_copy(g->tp_out[slot], 0, x, 0, bytes) ||
+            !ds4_gpu_tp_gate_encode(il, 0u)) return false;
+        ds4_gpu_tensor *first  = g->tp_rank ? g->tp_in[slot]  : g->tp_out[slot];
+        ds4_gpu_tensor *second = g->tp_rank ? g->tp_out[slot] : g->tp_in[slot];
+        return ds4_gpu_add_tensor(x, first, second, count) != 0;
+    }
+    /* Prefill (T > 1) or MTP layer: reuse g->routed_norm as peer scratch. */
+    ds4_gpu_tensor *peer = g->routed_norm;
+    if (!ds4_gpu_tp_big_gate_encode(il, T, x, peer, bytes)) return false;
+    if (!ds4_gpu_add_tensor(x, g->tp_rank ? peer : x,
+                            g->tp_rank ? x : peer, count)) return false;
+    /* Commit each prefill TP gate promptly so the Metal gate queue stays shallow. */
+    return ds4_gpu_flush_commands() != 0;
 }
 
 /* Optional offline quantizer input. Record the latent once per layer,
@@ -33172,14 +33187,150 @@ int ds4_engine_tp_vocab_split(ds4_engine *e) {
 }
 
 
+/* sf-ablate(cuda,deepseek4,deepseek41): host staging slab, split vocabulary head and DSpark lockstep; this child splits only Mistral 5 experts on Metal */
+#ifndef DS4_NO_GPU
+static int ds4_engine_tp_exchange(void *ud, uint32_t layer, uint32_t gate, uint64_t seq) {
+    ds4_tp *tp = ((ds4_engine *)ud)->tp.ctx;
+    if (layer >= DS4_N_LAYER || gate >= DS4_TP_GATES_PER_LAYER) return 0;
+    const int ok = ds4_tp_gate_exchange(tp, layer, gate, seq);
+    if (!ok) ds4_tp_mark_failed(tp);
+    return ok;
+}
+
+static int ds4_engine_tp_batch_exchange(void *ud, uint32_t layer,
+                                        uint32_t rows, uint64_t seq) {
+    ds4_tp *tp = ((ds4_engine *)ud)->tp.ctx;
+    if (layer >= DS4_TP_BATCH_GATES_PER_LAYER * DS4_N_LAYER ||
+        !rows || rows > DS4_TP_BATCH_MAX_ROWS) return 0;
+    const int ok = ds4_tp_batch_gate_exchange(tp, layer, rows, seq);
+    if (!ok) ds4_tp_mark_failed(tp);
+    return ok;
+}
+
+static int ds4_engine_tp_big_exchange(void *ud, uint32_t layer, uint64_t seq,
+                                      const void *out, void *in,
+                                      uint64_t bytes) {
+    ds4_tp *tp = ((ds4_engine *)ud)->tp.ctx;
+    const int ok = ds4_tp_big_gate_exchange(tp, layer, seq, out, in, bytes);
+    if (!ok) ds4_tp_mark_failed(tp);
+    return ok;
+}
+#endif
+
 int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errlen) {
+#ifdef DS4_NO_GPU
     (void)e; (void)tp;
-    snprintf(err, errlen, "tensor parallelism requires Metal or CUDA");
+    snprintf(err, errlen, "tensor parallelism requires Metal");
     return 0;
+#else
+    if (!e || !tp || e->backend != DS4_BACKEND_METAL) {
+        snprintf(err, errlen, "tensor parallelism requires Metal");
+        return 0;
+    }
+    if (e->tp.ctx) {
+        snprintf(err, errlen, "tensor parallelism already bound");
+        return 0;
+    }
+    if (!ds4_tp_agree_execution_mode(tp, 0u, &e->tp.v41_balanced_route, err, errlen)) return 0;
+    const uint32_t slots = (uint32_t)DS4_N_LAYER * DS4_TP_GATES_PER_LAYER;
+    const uint64_t vec_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t slab_bytes = ds4_tp_slab_bytes((uint32_t)DS4_N_LAYER, (uint32_t)DS4_N_EMBD);
+    e->tp.ctx = tp;
+    e->tp.slab = ds4_gpu_tensor_alloc(slab_bytes);
+    e->tp.zero_vec = ds4_gpu_tensor_alloc(vec_bytes);
+    e->tp.out_views = calloc(slots, sizeof(*e->tp.out_views));
+    e->tp.in_views = calloc(slots, sizeof(*e->tp.in_views));
+    const size_t batch_slots = (size_t)DS4_N_LAYER * DS4_TP_BATCH_GATES_PER_LAYER;
+    e->tp.batch_out_views = calloc(batch_slots, sizeof(*e->tp.batch_out_views));
+    e->tp.batch_in_views = calloc(batch_slots, sizeof(*e->tp.batch_in_views));
+    if (!e->tp.batch_out_views || !e->tp.batch_in_views) {
+        snprintf(err, errlen, "tp: batch view table allocation failed");
+        goto fail;
+    }
+    if (!e->tp.slab || !e->tp.zero_vec || !e->tp.out_views || !e->tp.in_views) {
+        snprintf(err, errlen, "tp: slab allocation failed (%llu bytes)",
+                 (unsigned long long)slab_bytes);
+        goto fail;
+    }
+    void *network_slab = ds4_gpu_tensor_contents(e->tp.slab);
+    if (!network_slab || !ds4_gpu_tensor_fill_f32(e->tp.slab, 0, slab_bytes / 4u) ||
+        !ds4_gpu_tensor_fill_f32(e->tp.zero_vec, 0, vec_bytes / 4u) ||
+        !ds4_gpu_synchronize()) {
+        snprintf(err, errlen, "tp: slab initialization failed");
+        goto fail;
+    }
+    if (!ds4_tp_attach_slab(tp, network_slab, err, errlen)) goto fail;
+    for (uint32_t l = 0; l < (uint32_t)DS4_N_LAYER; l++) {
+        for (uint32_t gate = 0; gate < DS4_TP_GATES_PER_LAYER; gate++) {
+            const uint32_t slot = l * DS4_TP_GATES_PER_LAYER + gate;
+            e->tp.out_views[slot] = ds4_gpu_tensor_view(
+                    e->tp.slab, ds4_tp_slab_out_offset(tp, l, gate), vec_bytes);
+            e->tp.in_views[slot] = ds4_gpu_tensor_view(
+                    e->tp.slab, ds4_tp_slab_in_offset(tp, l, gate), vec_bytes);
+            if (!e->tp.out_views[slot] || !e->tp.in_views[slot]) {
+                snprintf(err, errlen, "tp: slab view creation failed");
+                goto fail;
+            }
+        }
+    }
+    for (uint32_t l = 0; l < batch_slots; l++) {
+        e->tp.batch_out_views[l] = ds4_gpu_tensor_view(
+                e->tp.slab, ds4_tp_slab_batch_out_offset(tp, l),
+                (uint64_t)DS4_TP_BATCH_MAX_ROWS * vec_bytes);
+        e->tp.batch_in_views[l] = ds4_gpu_tensor_view(
+                e->tp.slab, ds4_tp_slab_batch_in_offset(tp, l),
+                (uint64_t)DS4_TP_BATCH_MAX_ROWS * vec_bytes);
+        if (!e->tp.batch_out_views[l] || !e->tp.batch_in_views[l]) {
+            snprintf(err, errlen, "tp: batch slab view creation failed");
+            goto fail;
+        }
+    }
+    if (!ds4_gpu_tp_init((uint32_t)ds4_tp_rank(tp),
+                         e->tp.slab, ds4_tp_slab_gpu_flags_offset(tp),
+                         ds4_tp_slab_out_offset(tp, 0, 0), vec_bytes,
+                         ds4_engine_tp_exchange, e)) {
+        snprintf(err, errlen, "tp: gate service init failed");
+        goto fail;
+    }
+    ds4_gpu_tp_set_batch_exchange(ds4_engine_tp_batch_exchange);
+    ds4_gpu_tp_set_big_exchange(ds4_engine_tp_big_exchange);
+    e->tp.rank = ds4_tp_rank(tp);
+    e->tp.eval_seq = 0;
+    e->tp.active = true;
+    ds4_log(stderr, DS4_LOG_OK,
+            "tensor parallelism bound: rank %d, 50/50 expert ownership, %s transport\n",
+            e->tp.rank, ds4_tp_is_rdma(tp) ? "rdma" : "tcp");
+    return 1;
+fail:
+    ds4_engine_tp_unbind(e);
+    return 0;
+#endif
 }
 
 void ds4_engine_tp_unbind(ds4_engine *e) {
+#ifndef DS4_NO_GPU
+    if (!e || !e->tp.ctx) return;
+    ds4_gpu_tp_shutdown();
+    ds4_tp_detach_slab(e->tp.ctx);
+    const uint32_t slots = (uint32_t)DS4_N_LAYER * DS4_TP_GATES_PER_LAYER;
+    for (uint32_t i = 0; i < slots; i++) {
+        if (e->tp.out_views) ds4_gpu_tensor_free(e->tp.out_views[i]);
+        if (e->tp.in_views) ds4_gpu_tensor_free(e->tp.in_views[i]);
+    }
+    for (uint32_t i = 0; i < DS4_TP_BATCH_GATES_PER_LAYER * (uint32_t)DS4_N_LAYER; i++) {
+        if (e->tp.batch_out_views) ds4_gpu_tensor_free(e->tp.batch_out_views[i]);
+        if (e->tp.batch_in_views) ds4_gpu_tensor_free(e->tp.batch_in_views[i]);
+    }
+    free(e->tp.batch_out_views);
+    free(e->tp.batch_in_views);
+    free(e->tp.out_views);
+    free(e->tp.in_views);
+    ds4_gpu_tensor_free(e->tp.zero_vec);
+    ds4_gpu_tensor_free(e->tp.slab);
+    memset(&e->tp, 0, sizeof(e->tp));
+#else
     (void)e;
+#endif
 }
 
 bool ds4_engine_is_glm_dsa(ds4_engine *e) {
@@ -34947,6 +35098,13 @@ static int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
         ds4_session_invalidate(s);
         return rc;
     }
+#ifndef DS4_NO_GPU
+    if (rc == 0 && s->engine && s->engine->tp.active && ds4_gpu_tp_failed()) {
+        snprintf(err, errlen, "tp: gate transport failed");
+        if (ds4_session_tp_leader(s)) ds4_session_invalidate(s);
+        return 1;
+    }
+#endif
     /* Vocab-split head: merge the halves after every eval. */
     if (rc == 0 && s->engine && s->engine->tp.active && s->engine->tp.vocab_split) {
         const uint32_t vhalf = (uint32_t)DS4_N_VOCAB / 2u;
