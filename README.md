@@ -39,8 +39,8 @@ and tested on is an Apple M5 Max.
 
 The work so far has gone into Nano: its decode, its built-in MTP draft and
 its prefill. Flash shares every kernel with Nano, so it inherits whatever
-helps a shared kernel, but nothing has been tuned for it yet, and in
-particular its SSD streaming path is still upstream's. None of it changed
+helps a shared kernel. Its SSD streaming path got its first two changes on
+2026-12-24 (see "Since then" below). None of it changed
 what the model writes: every speed-up keeps the output bit for bit identical
 (see "Speed without changing the output" below).
 
@@ -80,7 +80,7 @@ Where it comes from:
   of the matrix in registers and walks 64 tokens through it (`70` in
   `openspec/changes/archive`). The router went from 6.4 to 1.2 ms per layer
   on a 2048-token chunk. The routed experts, about half of the prefill, run
-  as in ds4: wider expert tiles were measured and lost (`75`, closed).
+  as in ds4 in this comparison; `86` has since replaced their kernel.
 - **Decode, about +9%.** Fewer launches and fewer passes over memory per
   token: the q, k and v convolutions of the gated delta layers in one launch,
   the MoE shortcut and the mixer residual read in one launch, the wide
@@ -121,6 +121,39 @@ spends its time reading missing experts from the SSD, and the per-token GPU
 work that the Nano changes shave is hidden behind those reads. MTP gains 4%
 from the cheaper draft. Making SSD streaming faster is the open work for
 Flash.
+
+### Since then (2026-12-24)
+
+The tables above compare `1aa61e3` with ds4. This one compares `main`
+`e23f967` with the changes `80` to `92` in `openspec/changes`, most of them
+ports of open upstream pull requests. Bench on *I Promessi Sposi*, tokens/s,
+A B B A:
+
+| Measurement | before | after | change |
+|---|---:|---:|---:|
+| Nano prefill, first 2048 tokens | 1369.5 | 1685.1 | +23.0% |
+| Nano prefill, +6144 to context 8192 | 1229.4 | 1543.0 | +25.5% |
+| Nano prefill, +24576 to context 32768 | 1130.5 | 1424.8 | +26.0% |
+| Nano decode at 2048 | 73.4 | 73.4 | +0.1% |
+| Nano decode at 32768 | 67.7 | 71.3 | +5.3% |
+| Nano decode at 65536 (index kernels only) | 60.2 | 68.3 | +13.4% |
+| Nano decode at 131072 (index kernels only) | 50.8 | 66.0 | +29.8% |
+| Flash prefill, first 2048 tokens | 168.8 | 181.9 | +7.7% |
+| Flash prefill, +8192 to context 10240 | 261.4 | 341.8 | +30.8% |
+| Flash prefill, +8192 to context 18432 | 256.8 | 339.9 | +32.4% |
+| Flash decode at 2048 | 15.9 | 17.3 | +8.9% |
+| Flash decode at 18432 | 16.2 | 17.7 | +9.4% |
+
+Decode rows are plain. With `--mtp`, Flash gains about 1% from the router
+overlap.
+
+- **Prefill:** the routed experts build their operands in SIMD-group registers
+  (`86`), and attention reads each K/V row once for four heads.
+- **Long context:** scoring and top-k of the sparse attention index use the
+  whole GPU at decode (`88`).
+- **Flash:** the GPU keeps working while the CPU waits for the router (`90`),
+  and two prefill chunks run at each layer before the next, so fewer experts
+  are read twice (`92`).
 
 ### How it was measured
 

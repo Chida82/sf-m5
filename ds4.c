@@ -601,6 +601,14 @@ static uint64_t m5_score_count(uint32_t ctx, uint32_t tokens) {
     return full < limit ? full : limit;
 }
 
+enum { M5_SSD_PAIR_MIN = 64 };
+
+/* Streamed prefill runs two consecutive chunks at each layer, so the second
+ * reuses the experts that the first one read. */
+static bool m5_ssd_pair_prefill(uint32_t ctx, uint32_t chunk) {
+    return chunk >= M5_SSD_PAIR_MIN && chunk <= ctx / 2;
+}
+
 static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_t prefill_chunk, bool ssd) {
     ds4_context_memory m = {0};
     if (ctx == 0) ctx = 1u;
@@ -656,6 +664,7 @@ static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_
         row_f32 += E + (uint64_t)g_ds4_m5.dsa_n_head * g_ds4_m5.dsa_head_dim +
             g_ds4_m5.dsa_head_dim + g_ds4_m5.dsa_n_head + g_ds4_m5.dsa_top_k;
     }
+    if (ssd && m5_ssd_pair_prefill(ctx, T)) row_f32 += 1u + WR * E;
     /* GPU logits + host logits/sample_probs */
     m.scratch_bytes = ((uint64_t)T * row_f32 + 3u * V) * sizeof(float);
     if (g_ds4_m5.dsa_n_head > 0) m.scratch_bytes += m5_score_count(ctx, T) * sizeof(float);
@@ -25951,6 +25960,9 @@ typedef struct {
     /* Transient scratch for up to cap_tokens */
     ds4_gpu_tensor *token_ids;
     ds4_gpu_tensor *R;
+    bool ssd_pair_enabled;
+    ds4_gpu_tensor *ssd_pair_ids; /* Only live during a paired sync. */
+    ds4_gpu_tensor *ssd_pair_R;
     ds4_gpu_tensor *normed;
     ds4_gpu_tensor *rx;
     ds4_gpu_tensor *u;
@@ -29446,16 +29458,20 @@ static void m5_ssd_lru_demote(ds4_m5_gpu_graph *g, int32_t s) {
  * away layer 0 just as the next chunk gets there. Give the least used
  * experts back to the next layer first. This only changes eviction order.
  * All the experts in this chunk still run, including the ones at the tail. */
-static void m5_ssd_retain_hot(ds4_m5_gpu_graph *g, const int32_t *map,
-                              const uint32_t *counts, uint32_t ne) {
+static void m5_ssd_retain_hot(ds4_m5_gpu_graph *g, const int32_t *map, uint32_t *counts,
+                              const uint32_t *first_counts, uint32_t ne) {
     const uint32_t keep = g->ssd_keep_per_layer;
     if (!keep || keep >= ne) return;
-    uint32_t used = 0;
-    for (uint32_t e = 0; e < ne; e++) used += counts[e] != 0;
+    uint32_t used = 0, hi = 0;
+    for (uint32_t e = 0; e < ne; e++) {
+        if (first_counts) counts[e] += first_counts[e];
+        used += counts[e] != 0;
+        if (counts[e] > hi) hi = counts[e];
+    }
     if (used <= keep) return;
 
     /* Find the cutoff frequency without sorting. On a tie keep lower IDs. */
-    uint32_t lo = 1, hi = g->ssd_max_rows;
+    uint32_t lo = 1;
     while (lo < hi) {
         const uint32_t mid = (lo + hi) / 2;
         uint32_t above = 0;
@@ -29673,7 +29689,7 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
 static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
                                            uint32_t il, uint32_t T, const m5_ssd_ahead *ahead,
-                                           bool *up_done) {
+                                           bool *up_done, uint32_t *pair_counts, bool first) {
     (void)ahead;
     const double t0 = m5_now_ms();
     const uint32_t K = DS4_N_EXPERT_USED;
@@ -29691,7 +29707,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
     /* The CUDA grid has one channel per cache slot. Bound its width by
      * the busiest actual expert, rather than all tokens times top-k. */
-    uint32_t counts[DS4_MAX_EXPERT] = {0};
+    uint32_t scratch[DS4_MAX_EXPERT];
+    uint32_t *counts = first ? pair_counts : scratch;
+    memset(counts, 0, NE * sizeof(*counts));
     g->ssd_max_rows = 1;
     for (uint32_t i = 0; i < total; i++) {
         const uint32_t e = (uint32_t)top_idx[i];
@@ -29757,7 +29775,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         n_miss++;
     }
 
-    if (ok && T >= 64) m5_ssd_retain_hot(g, layer_map, counts, NE);
+    /* A pair fits all experts of this layer. Apply its retention budget once,
+     * after both chunks, without changing the per-chunk execution grid. */
+    if (ok && T >= 64 && !first) m5_ssd_retain_hot(g, layer_map, counts, pair_counts, NE);
     if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
         ok = m5_ssd_decode(g, l, misses, n_miss);
         *up_done = ok;
@@ -29940,6 +29960,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
 
     g->token_ids     = m5_alloc_i32(T);
     g->R             = m5_alloc_f32(T * WR * E);
+    g->ssd_pair_enabled = g->ssd_streaming && g->ssd_n_slots >= NE &&
+                          m5_ssd_pair_prefill(ctx_cap, cap_tokens);
     g->normed        = m5_alloc_f32(T * E);
     g->rx            = m5_alloc_f32(T * E);
     g->u             = m5_alloc_f32(T * E);
@@ -30123,13 +30145,18 @@ static bool m5_select_keys(ds4_m5_gpu_graph *g, uint32_t il, uint32_t T,
 static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                        const int *tokens, uint32_t n_tokens, bool all_logits,
                                        float *logits_out, int32_t *argmax_out) {
-    if (!g || n_tokens == 0 || n_tokens > g->cap_tokens || g->pos + n_tokens > g->ctx_cap) return false;
+    if (!g || n_tokens == 0 || g->pos + n_tokens > g->ctx_cap) return false;
     if (all_logits && n_tokens > g->logit_rows_cap) return false;
 
     g->mtp_pair_valid = false;
     const char *calib = n_tokens > 2 ? getenv("DS4_M5_CALIBRATE_DIR") : NULL;
-    const uint32_t T = n_tokens;
-    const uint32_t pos0 = g->pos;
+    const bool paired = n_tokens > g->cap_tokens;
+    const uint32_t first_rows = paired ? g->cap_tokens : 0;
+    const uint32_t last_rows = n_tokens - first_rows;
+    if (paired && (!g->ssd_pair_R || last_rows < M5_SSD_PAIR_MIN || last_rows > g->cap_tokens ||
+                   all_logits || g->tp_world > 1 || g->vis_span_count || calib)) return false;
+    uint32_t T = last_rows;
+    const uint32_t start = g->pos;
     const uint32_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
     const uint32_t WR = g_ds4_m5.wide_residual_count;
     const float max_forget = g_ds4_m5.wide_residual_max_forget;
@@ -30145,7 +30172,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     bool has_vision_in_chunk = false;
     if (g->vis_spans && g->vis_span_count > 0) {
         for (uint32_t i = 0; i < T; i++) {
-            if (m5_vision_row_at(g->vis_spans, g->vis_span_count, pos0 + i) != NULL) {
+            if (m5_vision_row_at(g->vis_spans, g->vis_span_count, start + i) != NULL) {
                 has_vision_in_chunk = true;
                 break;
             }
@@ -30157,7 +30184,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         float *R_host = xmalloc((size_t)T * WR * E * sizeof(float));
         for (uint32_t i = 0; i < T; i++) {
             float *dst0 = R_host + (size_t)i * WR * E;
-            const float *vrow = m5_vision_row_at(g->vis_spans, g->vis_span_count, pos0 + i);
+            const float *vrow = m5_vision_row_at(g->vis_spans, g->vis_span_count, start + i);
             if (vrow) memcpy(dst0, vrow, E * sizeof(float));
             else qwen4_ref_row(m, w->token_embd, (uint64_t)tokens[i], dst0);
             for (uint32_t s = 1; s < WR; s++) memcpy(dst0 + (size_t)s * E, dst0, E * sizeof(float));
@@ -30165,16 +30192,10 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         ok = ds4_gpu_tensor_write(g->R, 0, R_host, (uint64_t)T * WR * E * sizeof(float)) != 0;
         free(R_host);
         if (!ok) return false;
-    } else if (T <= 16u) {
-        int32_t ids_stack[16];
-        for (uint32_t i = 0; i < T; i++) ids_stack[i] = (int32_t)tokens[i];
-        ok = ds4_gpu_tensor_write(g->token_ids, 0, ids_stack, (uint64_t)T * sizeof(int32_t)) != 0;
-        if (!ok) return false;
     } else {
-        int32_t *ids_i32 = xmalloc((size_t)T * sizeof(int32_t));
-        for (uint32_t i = 0; i < T; i++) ids_i32[i] = (int32_t)tokens[i];
-        ok = ds4_gpu_tensor_write(g->token_ids, 0, ids_i32, (uint64_t)T * sizeof(int32_t)) != 0;
-        free(ids_i32);
+        _Static_assert(sizeof(*tokens) == sizeof(int32_t), "Mistral 5 expects 32-bit token IDs");
+        if (paired) ok = ds4_gpu_tensor_write(g->ssd_pair_ids, 0, tokens, first_rows * sizeof(*tokens)) != 0;
+        ok = ok && ds4_gpu_tensor_write(g->token_ids, 0, tokens + first_rows, last_rows * sizeof(*tokens)) != 0;
         if (!ok) return false;
     }
 
@@ -30185,7 +30206,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     memset(&dg_key, 0, sizeof(dg_key));
     int dg_rc = -1;
     if (try_decode_graph) {
-        ok = ds4_gpu_tensor_write(g->d_pos0, 0, &pos0, sizeof(uint32_t)) != 0;
+        ok = ds4_gpu_tensor_write(g->d_pos0, 0, &start, sizeof(uint32_t)) != 0;
         if (!ok) return false;
         dg_key.il = 0;
         dg_key.island = (T == 2u) ? 1u : 0u;
@@ -30217,8 +30238,12 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         in_cmd = true;
     }
 
+    if (paired) {
+        ok = ds4_gpu_m5_embed_replicate_tensor(g->ssd_pair_R, g->ssd_pair_ids, m->map, m->size,
+                w->token_embd->abs_offset, w->token_embd->type, first_rows, E, V, WR) != 0;
+    }
     if (!has_vision_in_chunk) {
-        ok = ds4_gpu_m5_embed_replicate_tensor(g->R, g->token_ids, m->map, m->size,
+        ok = ok && ds4_gpu_m5_embed_replicate_tensor(g->R, g->token_ids, m->map, m->size,
                 w->token_embd->abs_offset, w->token_embd->type, T, E, V, WR) != 0;
     }
 
@@ -30233,11 +30258,24 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     if (g->ssd_streaming && T >= min_ahead && g->tp_world <= 1 && g->ssd_n_slots >= 2 * NE &&
         NE <= DS4_MAX_EXPERT && E >= K && FE >= K)
         ahead = m5_ssd_ahead_new(g, sample * K);
-    for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
+    /* Keep both residuals, but run the original chunk shapes in causal order.
+     * Only the last chunk can let read-ahead evict this layer's experts. */
+    ds4_gpu_tensor *last_R = g->R;
+    const uint32_t chunks = paired ? 2u : 1u;
+    uint32_t pair_counts[DS4_MAX_EXPERT];
+    for (uint32_t pass = 0; pass < chunks * g_ds4_m5.n_blocks && ok; pass++) {
+        const uint32_t il = pass / chunks;
+        const bool first = paired && pass % 2u == 0;
+        const uint32_t pos0 = first ? start : start + first_rows;
+        if (paired) {
+            T = first ? first_rows : last_rows;
+            g->R = first ? g->ssd_pair_R : last_R;
+            g->pos = pos0;
+        }
         const ds4_layer_weights *l = &w->layer[il];
         uint32_t next = il + 1;
         if (ahead) while (next < g_ds4_m5.n_blocks && !ds4_m5_is_moe(next)) next++;
-        const bool predict = ahead && next < g_ds4_m5.n_blocks;
+        const bool predict = !first && ahead && next < g_ds4_m5.n_blocks;
         const bool is_moe = ds4_m5_is_moe(il);
         bool router_pending = false;
 
@@ -30274,7 +30312,9 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
              * The mixer and shared FFN scratch is still free at this point. */
             if (predict) {
                 const ds4_layer_weights *q = &w->layer[next];
-                ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
+                /* The first chunk runs next and has already finished this layer. */
+                const ds4_gpu_tensor *sample_R = paired ? g->ssd_pair_R : g->R;
+                ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, sample_R, m->map, m->size,
                         q->m5_moe_sc_read->abs_offset, q->m5_moe_sc_norm->abs_offset, sample, E, WR, DS4_RMS_EPS);
                 ok = ok && m5_graph_dense_mm(g->router_logits, m, q->ffn_gate_inp, g->normed, sample);
                 ok = ok && ds4_gpu_m5_moe_router_tensor(g->ffn_h, g->u_sh, g->router_logits,
@@ -30409,7 +30449,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                     else memcpy(g->ssd_top_idx_host, src, (size_t)T * K * sizeof(int32_t));
                 }
                 m5_ssd_ahead_finish(g, ahead, ok ? T * K : 0);
-                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done);
+                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done,
+                                                          paired ? pair_counts : NULL, first);
                 if (ok && predict) m5_ssd_ahead_start(g, ahead, &w->layer[next], next, sample * K);
             }
             const uint32_t up = l->ffn_up_exps->type, down = l->ffn_down_exps->type;
@@ -30480,6 +30521,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ds4_gpu_flush_commands() != 0;
     }
 
+    g->R = last_R;
+    g->pos = start;
     m5_ssd_ahead_finish(g, ahead, 0); /* Also drain on a failed GPU command. */
     free(ahead);
     if (ok && want_head) {
@@ -30528,7 +30571,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     }
     if (in_cmd && !ds4_gpu_end_commands()) ok = false;
     if (!ok) return false;
-    g->pos += T;
+    g->pos += n_tokens;
 
     const uint64_t rows = all_logits ? T : 1u;
     if (logits_out && !ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * V * sizeof(float))) return false;
@@ -30705,7 +30748,8 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                 memset(&mtp_l, 0, sizeof(mtp_l));
                 mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
                 mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
-                ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1, NULL, NULL);
+                ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1,
+                                                          NULL, NULL, NULL, false);
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                               g->ssd_slots_gpu, g->ssd_up_pool, w->m5_mtp_up_exps->type,
                               1, g->ssd_n_slots, K, g->ssd_max_rows, LD, FE, g_ds4_m5.sqrelu_clamp);
@@ -34515,43 +34559,63 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         s->checkpoint.len = 0;
         s->checkpoint_valid = false;
     }
-    s->m5_graph.vis_spans = s->sync_images;
-    s->m5_graph.vis_span_count = s->sync_image_count;
-    for (int i = s->checkpoint.len; i < prompt->len;) {
+    ds4_m5_gpu_graph *g = &s->m5_graph;
+    g->vis_spans = s->sync_images;
+    g->vis_span_count = s->sync_image_count;
+    const uint32_t cap = g->cap_tokens;
+    /* With read-ahead, a short second chunk cannot hide next-layer reads. */
+    const uint32_t min_tail = g->ssd_n_slots < 2u * DS4_N_EXPERT ? M5_SSD_PAIR_MIN : cap;
+    const int begin = s->checkpoint.len;
+    int rc = 0;
+    for (int i = begin; i < prompt->len;) {
         if (ds4_session_cancelled(s)) {
-            s->m5_graph.vis_spans = NULL;
-            s->m5_graph.vis_span_count = 0;
             snprintf(err, errlen, "interrupted");
-            s->checkpoint_valid = s->checkpoint.len > 0;
-            return DS4_SESSION_SYNC_INTERRUPTED;
+            rc = DS4_SESSION_SYNC_INTERRUPTED;
+            break;
         }
         const uint32_t rem = (uint32_t)(prompt->len - i);
-        const uint32_t step = rem < s->m5_graph.cap_tokens ? rem : s->m5_graph.cap_tokens;
-        const bool last = (i + (int)step == prompt->len);
-        if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
-                                     prompt->v + i, step, false, last ? s->logits : NULL)) {
-            s->m5_graph.vis_spans = NULL;
-            s->m5_graph.vis_span_count = 0;
-            s->checkpoint_valid = false;
-            snprintf(err, errlen, "Mistral 5 GPU prefill failed at token %d", i);
-            return 1;
+        uint32_t step = rem < cap ? rem : cap;
+        if (i == begin && g->ssd_pair_enabled && rem >= cap + min_tail &&
+            !s->sync_image_count && !e->tp.active && !getenv("DS4_M5_CALIBRATE_DIR")) {
+            g->ssd_pair_ids = m5_alloc_i32(cap);
+            if (g->ssd_pair_ids) g->ssd_pair_R = ds4_gpu_tensor_alloc(ds4_gpu_tensor_bytes(g->R));
+            if (!g->ssd_pair_R)
+                fprintf(stderr, "ds4: insufficient workspace for paired prefill, using single chunks\n");
         }
-        if (e->glm_mtp &&
-            !m5_graph_mtp_prime(&s->m5_graph, &e->model, &e->weights, prompt->v + i + 1, last ? step - 1u : step)) {
-            s->m5_graph.vis_spans = NULL;
-            s->m5_graph.vis_span_count = 0;
-            s->checkpoint_valid = false;
-            snprintf(err, errlen, "Mistral 5 MTP priming failed at token %d", i);
-            return 1;
+        if (g->ssd_pair_R && rem >= cap + min_tail) step = rem < 2u * cap ? rem : 2u * cap;
+        const bool last = (i + (int)step == prompt->len);
+        if (!m5_graph_forward_tokens(g, &e->model, &e->weights,
+                                     prompt->v + i, step, false, last ? s->logits : NULL)) {
+            snprintf(err, errlen, "Mistral 5 GPU prefill failed at token %d", i);
+            rc = 1;
+            break;
+        }
+        if (e->glm_mtp) {
+            /* A pair leaves two residuals: prime the MTP cache from both, in order. */
+            const uint32_t head = step > cap ? cap : 0u, tail = step - head;
+            ds4_gpu_tensor *last_R = g->R;
+            if (head) g->R = g->ssd_pair_R;
+            bool primed = m5_graph_mtp_prime(g, &e->model, &e->weights, prompt->v + i + 1, head);
+            g->R = last_R;
+            primed = primed && m5_graph_mtp_prime(g, &e->model, &e->weights, prompt->v + i + 1 + head,
+                                                  last ? tail - 1u : tail);
+            if (!primed) {
+                snprintf(err, errlen, "Mistral 5 MTP priming failed at token %d", i);
+                rc = 1;
+                break;
+            }
         }
         for (uint32_t j = 0; j < step; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
         i += (int)step;
         if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
     }
-    s->m5_graph.vis_spans = NULL;
-    s->m5_graph.vis_span_count = 0;
-    s->checkpoint_valid = true;
-    return 0;
+    ds4_gpu_tensor_free(g->ssd_pair_ids);
+    ds4_gpu_tensor_free(g->ssd_pair_R);
+    g->ssd_pair_ids = g->ssd_pair_R = NULL;
+    g->vis_spans = NULL;
+    g->vis_span_count = 0;
+    s->checkpoint_valid = rc == 0 || (rc == DS4_SESSION_SYNC_INTERRUPTED && s->checkpoint.len > 0);
+    return rc;
     }
 #endif
 }
