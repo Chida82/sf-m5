@@ -22472,8 +22472,8 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
 static void test_kv_cache_eviction_score_decays_stale_hits(void) {
     /* stale: lower tokens-per-byte (e.g. tool-heavy prompt) but boosted by
      * 10 hits well in the past.  fresh: higher tokens-per-byte and zero hits,
-     * just stored.  The stale hit bonus decays by inactivity, so fresh wins on
-     * its better baseline even though stale once had more successful hits. */
+     * just stored.  The score decays by inactivity, so fresh wins even though
+     * stale once had more successful hits. */
     const uint64_t now = 1000u + 14u * KV_CACHE_HIT_HALF_LIFE_SECONDS;
     kv_entry stale = {.tokens = 1024, .hits = 10, .file_size = 4096, .last_used = 1000};
     kv_entry fresh = {.tokens = 2048, .hits = 0,  .file_size = 4096, .last_used = now};
@@ -22482,9 +22482,33 @@ static void test_kv_cache_eviction_score_decays_stale_hits(void) {
     double f_on = kv_entry_eviction_score(&fresh, NULL, now, NULL);
     TEST_ASSERT(s_on < f_on);
 
-    /* A fresh entry's score never decays below its (0+1) * tokens/size floor,
-     * regardless of how old another entry's hit history is. */
-    TEST_ASSERT(f_on == 1.0 * (double)fresh.tokens / (double)fresh.file_size);
+    /* An entry nobody reused ages too: half the score at each half-life. */
+    const double aged = kv_entry_eviction_score(
+        &fresh, NULL, now + KV_CACHE_HIT_HALF_LIFE_SECONDS, NULL);
+    TEST_ASSERT(fabs(aged / f_on - 0.5) < 1e-9);
+}
+
+/* Sizes of Mistral 5 Nano checkpoints: a fixed part, then 20 KiB a token. */
+static void test_kv_cache_eviction_score_long_against_short(void) {
+    const uint64_t now = 1000u + KV_CACHE_HIT_HALF_LIFE_SECONDS;
+    const uint64_t mib = 1024u * 1024u;
+    kv_entry small = {.tokens = 560, .file_size = 42 * mib, .last_used = now};
+    kv_entry large = {.tokens = 20480, .file_size = 431 * mib, .last_used = now};
+
+    /* Never reused: the long one costs more to compute again, and stays. */
+    TEST_ASSERT(kv_entry_eviction_score(&small, NULL, now, NULL) <
+                kv_entry_eviction_score(&large, NULL, now, NULL));
+    /* Two reuses are enough for the short one (three without the exponent). */
+    small.hits = 2;
+    TEST_ASSERT(kv_entry_eviction_score(&small, NULL, now, NULL) >
+                kv_entry_eviction_score(&large, NULL, now, NULL));
+    /* One is enough once the long one has been idle for a half-life. */
+    small.hits = 1;
+    TEST_ASSERT(kv_entry_eviction_score(&small, NULL, now, NULL) <
+                kv_entry_eviction_score(&large, NULL, now, NULL));
+    large.last_used = 1000;
+    TEST_ASSERT(kv_entry_eviction_score(&small, NULL, now, NULL) >
+                kv_entry_eviction_score(&large, NULL, now, NULL));
 }
 
 static void test_kv_cache_eviction_decayed_hits_tie_break_by_age(void) {
@@ -23433,6 +23457,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_prefers_superseded_continued_prefix();
     test_kv_cache_eviction_keeps_smaller_context_prefix();
     test_kv_cache_eviction_score_decays_stale_hits();
+    test_kv_cache_eviction_score_long_against_short();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
 }

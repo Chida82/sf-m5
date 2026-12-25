@@ -44,9 +44,14 @@
 #define KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS 32
 #define KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS 2048
 #define KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS 10000
-/* Disk-hit counts are evidence that a checkpoint was useful, but only while
- * the workload still resembles the one that produced those hits. */
-#define KV_CACHE_MIN_EFFECTIVE_HITS 0.01
+/* Below 1: a checkpoint counts a little less per token the longer it is, so
+ * that one long conversation nobody resumes does not outlive the short prefixes
+ * in use.  Replaying two weeks of server logs without the RAM tier, 0.8 already
+ * dropped every long one within an hour. */
+#define KV_CACHE_TOKENS_EXPONENT 0.9
+/* About four months.  Without a limit the scores of very old checkpoints would
+ * all underflow to zero and lose their order. */
+#define KV_CACHE_MAX_HALF_LIVES 512.0
 /* A continued checkpoint that is a strict prefix of the incoming store is a
  * routine waypoint on the same path. Keep recent hits meaningful, but make
  * never-hit or stale waypoints cheap victims while pre-evicting for the new
@@ -549,17 +554,17 @@ double ds4_kvstore_entry_eviction_score(
         const ds4_kvstore_eviction_context *incoming) {
     if (!e || e->file_size == 0) return 0.0;
     (void)live;
-    double effective_hits = (double)e->hits;
-    uint64_t used_at = e->last_used ? e->last_used : e->created_at;
-    if (used_at == 0) {
-        effective_hits = 0.0;
-    } else if (now > used_at) {
-        double elapsed = (double)(now - used_at);
-        effective_hits *= exp2(-elapsed / (double)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS);
-        if (effective_hits < KV_CACHE_MIN_EFFECTIVE_HITS) effective_hits = 0.0;
-    }
-    double score = (effective_hits + 1.0) *
-                   (double)e->tokens / (double)e->file_size;
+    /* The whole score halves with the time since the last use, not only the
+     * hits: otherwise a checkpoint never reused would never age. */
+    const uint64_t used_at = e->last_used ? e->last_used : e->created_at;
+    const double elapsed = now > used_at ? (double)(now - used_at) : 0.0;
+    const double decay =
+        exp2(-fmin(elapsed / (double)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS,
+                   KV_CACHE_MAX_HALF_LIVES));
+    const double effective_hits = (double)e->hits * decay;
+    double score = ((double)e->hits + 1.0) * decay *
+                   pow((double)e->tokens, KV_CACHE_TOKENS_EXPONENT) /
+                   (double)e->file_size;
     if (kv_cache_reason_is_anchor(e->reason))
         score *= KV_CACHE_ANCHOR_REASON_SCORE_FACTOR;
     if (kv_cache_incoming_supersedes_continued(e, incoming)) {

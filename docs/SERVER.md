@@ -104,6 +104,10 @@ and have to leave RAM, or when they are too large for it. The live conversation
 is still saved at shutdown; other short checkpoints not reused by then are
 lost. The space is taken as it fills, from the same memory the GPU uses.
 
+When the disk budget is full, the checkpoint with the lowest score is deleted:
+`(reuses + 1) * tokens^0.9 / size`, halved every 6 hours since its last use.
+Checkpoints taken in the middle of a conversation count half of the others.
+
 TP cache loading rebuilds the saved token prefix on both ranks. It is not an
 instantaneous restoration of both GPUs. Pipeline loading redistributes the
 saved layer state over its route.
