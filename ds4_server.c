@@ -11482,7 +11482,7 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
                                                 const char *path) {
     if (!s || !slot || !path) return;
     pthread_mutex_lock(&s->kv_mu);
-    if (unlink(path) == 0) {
+    if (ds4_kvstore_discard(&s->kv, path)) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: kv cache discarded reason=prefill-failed file=%s",
                    path);
@@ -15544,6 +15544,7 @@ typedef struct {
     const char *trace_path;
     const char *kv_disk_dir;
     uint64_t kv_disk_space_mb;
+    uint64_t kv_ram_bytes;
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
     bool disable_exact_dsml_tool_replay;
@@ -15776,6 +15777,13 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
             c.kv_disk_space_mb = (uint64_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--kv-ram-space")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!ds4_kvstore_parse_space(v, &c.kv_ram_bytes)) {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: invalid value for %s: %s (use 0, <N>MB or <N>GB)", arg, v);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--kv-cache-min-tokens")) {
             c.kv_cache.min_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-cold-max-tokens")) {
@@ -15849,6 +15857,10 @@ static server_config parse_options(int argc, char **argv) {
     {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: --kv-cache-cold-max-tokens must be 0 or >= --kv-cache-min-tokens");
+        exit(2);
+    }
+    if (c.kv_ram_bytes && !c.kv_disk_dir) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --kv-ram-space needs --kv-disk-dir");
         exit(2);
     }
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
@@ -16025,6 +16037,7 @@ int main(int argc, char **argv) {
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
+        (void)ds4_kvstore_enable_ram(&s.kv, cfg.kv_ram_bytes);
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,

@@ -205,6 +205,171 @@ done:
     ds4_tokens_free(&prompt);
 }
 
+static int test_kv_files(const char *dir) {
+    int n = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *de; d && (de = readdir(d));) n += de->d_name[0] != '.';
+    if (d) closedir(d);
+    return n;
+}
+
+/* The writer thread works in background. */
+static bool test_kv_wait_files(const char *dir, int want) {
+    for (int i = 0; i < 1000 && test_kv_files(dir) != want; i++) usleep(10000);
+    return test_kv_files(dir) == want;
+}
+
+static char *test_kv_store(ds4_kvstore *kc, ds4_engine *e, ds4_session *s,
+                           const char *text, const char *reason) {
+    char err[192] = {0};
+    ds4_tokens p = {0};
+    ds4_tokenize_text(e, text, &p);
+    TEST_ASSERT(ds4_session_sync(s, &p, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_kvstore_store_live_prefix(kc, e, s, &p, p.len, reason, NULL, err, sizeof(err)));
+    char *key = ds4_kvstore_render_tokens_text(e, &p, NULL);
+    ds4_tokens_free(&p);
+    return key;
+}
+
+/* Loads key into a fresh state; its logits must be those of a replay. */
+static int test_kv_load(ds4_kvstore *kc, ds4_engine *e, ds4_session *s, const char *key) {
+    char err[192] = {0};
+    ds4_tokens p = {0};
+    const int vocab = ds4_engine_vocab_size(e);
+    float *a = malloc((size_t)vocab * sizeof(float)), *b = malloc((size_t)vocab * sizeof(float));
+    ds4_session_invalidate(s);
+    const int n = ds4_kvstore_try_load_text(kc, e, s, key, &p, NULL, NULL, false);
+    if (n > 0) {
+        TEST_ASSERT(p.len == n);
+        TEST_ASSERT(ds4_session_copy_logits(s, a, vocab) == vocab);
+        ds4_session_invalidate(s);
+        TEST_ASSERT(ds4_session_sync(s, &p, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(s, b, vocab) == vocab);
+        TEST_ASSERT(!memcmp(a, b, (size_t)vocab * sizeof(float)));
+    }
+    free(a);
+    free(b);
+    ds4_tokens_free(&p);
+    return n;
+}
+
+/* A stored file holds the payload once, exactly as a staged copy would. With a
+ * RAM tier only a reused, long or shutdown checkpoint becomes a file. */
+static void test_kvstore_ram_tier(void) {
+    ds4_engine *e = test_get_engine(false);
+    if (!e) return;
+    ds4_session *s = NULL;
+    char err[192] = {0}, dir[] = "/tmp/ds4-kvstore-test.XXXXXX", cmd[128];
+    TEST_ASSERT(mkdtemp(dir) != NULL);
+    TEST_ASSERT(ds4_session_create(&s, e, 512) == 0);
+    if (!s) return;
+    ds4_kvstore_options opt = ds4_kvstore_default_options();
+    opt.min_tokens = 1; /* a real tokenizer makes a few tokens of these texts */
+    ds4_kvstore kc;
+    char *key[8] = {0};
+
+    uint64_t v = 7;
+    TEST_ASSERT(ds4_kvstore_parse_space("0", &v) && v == 0);
+    TEST_ASSERT(ds4_kvstore_parse_space("512MB", &v) && v == 512ull << 20);
+    TEST_ASSERT(ds4_kvstore_parse_space("8gb", &v) && v == 8ull << 30);
+    TEST_ASSERT(!ds4_kvstore_parse_space("8", &v) && !ds4_kvstore_parse_space("", &v) &&
+                !ds4_kvstore_parse_space("-1GB", &v) && !ds4_kvstore_parse_space("99999999999GB", &v));
+
+    /* No RAM tier: straight to the file. */
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
+    TEST_ASSERT(!ds4_kvstore_enable_ram(&kc, 0) && !kc.ram);
+    key[0] = test_kv_store(&kc, e, s, "a direct checkpoint, never staged", "cold");
+    TEST_ASSERT(test_kv_files(dir) == 1);
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, key[0], ds4_engine_model_id(e),
+                                             ds4_engine_routed_quant_bits(e), 512) == 0);
+    const uint64_t file_size = kc.len ? kc.entry[0].file_size : 0;
+    TEST_ASSERT(file_size > 65536); /* more than one write() of the writer thread */
+    ds4_session_payload_file staged = {0};
+    TEST_ASSERT(ds4_session_stage_payload(s, &staged, err, sizeof(err)) == 0);
+    if (kc.len && staged.path) {
+        FILE *f = fopen(kc.entry[0].path, "rb"), *g = fopen(staged.path, "rb");
+        TEST_ASSERT(f && g && kc.entry[0].payload_bytes == staged.bytes);
+        if (f && g) {
+            fseeko(f, (off_t)(file_size - staged.bytes), SEEK_SET);
+            int x, y, same = 1;
+            do { x = getc(f); y = getc(g); same &= x == y; } while (x != EOF && y != EOF);
+            TEST_ASSERT(same);
+        }
+        if (f) fclose(f);
+        if (g) fclose(g);
+    }
+    ds4_session_payload_file_free(&staged);
+    TEST_ASSERT(test_kv_load(&kc, e, s, key[0]) > 0);
+    ds4_kvstore_close(&kc);
+
+    /* Room for four such checkpoints. */
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
+    TEST_ASSERT(ds4_kvstore_enable_ram(&kc, 4 * file_size + file_size / 2));
+    key[1] = test_kv_store(&kc, e, s, "reused in ram", "evict");
+    key[2] = test_kv_store(&kc, e, s, "never reused!", "evict");
+    TEST_ASSERT(test_kv_files(dir) == 1);
+    TEST_ASSERT(test_kv_load(&kc, e, s, key[1]) > 0);
+    TEST_ASSERT(test_kv_wait_files(dir, 2));
+    TEST_ASSERT(test_kv_load(&kc, e, s, key[1]) > 0); /* now from its file */
+    for (int i = 0; i < 8; i++) {
+        char text[32];
+        snprintf(text, sizeof(text), "filler number %d", i);
+        free(test_kv_store(&kc, e, s, text, "evict"));
+    }
+    TEST_ASSERT(test_kv_load(&kc, e, s, key[2]) == 0); /* pushed out */
+    TEST_ASSERT(test_kv_files(dir) == 2);
+    key[3] = test_kv_store(&kc, e, s, "failed prefill", "cold");
+    ds4_kvstore_load_result lr = {0};
+    ds4_tokens p = {0};
+    TEST_ASSERT(ds4_kvstore_try_load_text(&kc, e, s, key[3], &p, &lr, NULL, false) > 0);
+    TEST_ASSERT(lr.path && ds4_kvstore_discard(&kc, lr.path));
+    TEST_ASSERT(test_kv_load(&kc, e, s, key[3]) == 0);
+    ds4_tokens_free(&p);
+    ds4_kvstore_load_result_free(&lr);
+    key[4] = test_kv_store(&kc, e, s, "at shutdown", "shutdown");
+    TEST_ASSERT(test_kv_files(dir) == 3);
+    ds4_kvstore_close(&kc);
+    TEST_ASSERT(test_kv_files(dir) == 3);
+
+    /* Saved at shutdown while also in RAM: one write, not two. */
+    opt.ram_keep_tokens = 1;
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
+    TEST_ASSERT(ds4_kvstore_enable_ram(&kc, 4 * file_size + file_size / 2));
+    free(test_kv_store(&kc, e, s, "in ram, then shutdown", "evict"));
+    TEST_ASSERT(test_kv_files(dir) == 3);
+    key[7] = test_kv_store(&kc, e, s, "in ram, then shutdown", "shutdown");
+    char sha[41];
+    ds4_kvstore_sha1_bytes_hex(key[7], strlen(key[7]), sha);
+    char *saved = ds4_kvstore_path_for_sha(&kc, sha);
+    struct stat st0 = {0}, st1 = {0};
+    TEST_ASSERT(stat(saved, &st0) == 0);
+    ds4_kvstore_close(&kc);
+    TEST_ASSERT(stat(saved, &st1) == 0 && st0.st_ino == st1.st_ino);
+    free(saved);
+
+    /* Long checkpoints are kept, both when pushed out and at close; what does
+     * not fit goes straight to disk. */
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
+    TEST_ASSERT(ds4_kvstore_enable_ram(&kc, 2 * file_size + file_size / 2));
+    for (int i = 0; i < 6; i++) {
+        char text[32];
+        snprintf(text, sizeof(text), "long talk nr. %d", i);
+        char *k = test_kv_store(&kc, e, s, text, "evict");
+        if (i == 0) key[5] = k; else if (i == 5) key[6] = k; else free(k);
+    }
+    ds4_kvstore_close(&kc);
+    TEST_ASSERT(test_kv_files(dir) == 10);
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
+    for (int i = 0; i < 8; i++)
+        TEST_ASSERT(key[i] && (test_kv_load(&kc, e, s, key[i]) > 0) == (i != 2 && i != 3));
+    ds4_kvstore_close(&kc);
+
+    for (int i = 0; i < 8; i++) free(key[i]);
+    ds4_session_free(s);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    TEST_ASSERT(system(cmd) == 0);
+}
+
 /* The attention caches start at 8192 rows. Decoding past them copies every row;
  * syncing the longer prompt sizes them first and copies nothing. Both must give
  * the same logits, also after a restore and after going back to a short text. */
@@ -7636,6 +7801,7 @@ static const ds4_test_entry test_entries[] = {
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--mistral5-pair-rewind", "mistral5-pair-rewind", "keep the first token of an accepted Mistral 5 GPU pair", test_mistral5_pair_rewind},
+    {"--kvstore-ram-tier", "kvstore-ram-tier", "KV checkpoints: one write per file, and files only for reused ones with a RAM tier", test_kvstore_ram_tier},
     {"--mistral5-kv-growth", "mistral5-kv-growth", "attention caches grow past 8192 rows without changing a logit", test_mistral5_kv_growth},
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},

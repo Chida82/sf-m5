@@ -935,6 +935,16 @@ def test_metal_kv_growth(tmp: str) -> None:
     print("[PASS] Metal KV growth and restore past 8,192 rows match a replay")
 
 
+def test_kvstore_ram_tier(tmp: str) -> None:
+    gguf = os.path.join(tmp, "kvstore.gguf")
+    run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32", "--with-dsa"])
+    for backend in ("cpu", "metal") if detect_gpu_flag() == "--metal" else ("cpu",):
+        run([os.path.join(REPO_ROOT, "ds4_test"), "--kvstore-ram-tier"],
+            env={"DS4_TEST_MODEL": gguf, "DS4_TEST_BACKEND": backend,
+                 "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
+    print("[PASS] KV checkpoints are written once, and only when reused with a RAM tier")
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -1548,6 +1558,7 @@ def main() -> None:
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
         test_metal_kv_growth(tmp)
+        test_kvstore_ram_tier(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_mtp_drafted_stop_token(tmp)

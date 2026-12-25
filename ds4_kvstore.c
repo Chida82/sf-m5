@@ -12,11 +12,15 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -54,6 +58,7 @@
  * survive comparable continued entries, while still allowing pressure and poor
  * density to evict them. */
 #define KV_CACHE_ANCHOR_REASON_SCORE_FACTOR 2.0
+#define KV_CACHE_DEFAULT_RAM_KEEP_TOKENS 20000
 
 typedef struct {
     char *ptr;
@@ -168,6 +173,7 @@ ds4_kvstore_options ds4_kvstore_default_options(void) {
         .continued_interval_tokens = KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS,
         .boundary_trim_tokens = KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS,
         .boundary_align_tokens = KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS,
+        .ram_keep_tokens = KV_CACHE_DEFAULT_RAM_KEEP_TOKENS,
     };
 }
 
@@ -651,7 +657,325 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     return true;
 }
 
+/* RAM tier.
+ *
+ * Most checkpoints are never read again, and writing them wears the SSD for
+ * nothing.  An entry here is the exact content of the .kv file it would become:
+ * the first reuse writes that file, and an entry nobody reused is dropped.
+ *
+ * Callers already serialize the calls on one store.  The writer thread shares
+ * only the entry list and the entry states, under mu.  It never frees an entry:
+ * callers do, once it is DONE, so an entry found by a lookup stays valid for the
+ * whole call. */
+typedef enum {
+    KV_RAM_IDLE,
+    KV_RAM_QUEUED,
+    KV_RAM_WRITING,
+    KV_RAM_DONE,
+} kv_ram_state;
+
+typedef struct {
+    ds4_kvstore_entry e; /* path: the file this entry would become */
+    uint8_t *buf;        /* e.file_size bytes, read-only once queued */
+    kv_ram_state state;
+    bool discard;
+    bool failed;
+} kv_ram_entry;
+
+struct ds4_kvstore_ram {
+    ds4_kvstore *kc;
+    uint64_t budget;
+    uint64_t bytes;
+    kv_ram_entry **v; /* least recently used first */
+    int len;
+    int cap;
+    bool stop;
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+};
+
+static void kv_ram_remove(struct ds4_kvstore_ram *r, int i) {
+    kv_ram_entry *m = r->v[i];
+    r->bytes -= m->e.file_size;
+    memmove(r->v + i, r->v + i + 1, (size_t)(r->len - i - 1) * sizeof(r->v[0]));
+    r->len--;
+    ds4_kvstore_entry_free(&m->e);
+    free(m->buf);
+    free(m);
+}
+
+static void kv_ram_reap(struct ds4_kvstore_ram *r) {
+    for (int i = r->len - 1; i >= 0; i--)
+        if (r->v[i]->state == KV_RAM_DONE) kv_ram_remove(r, i);
+}
+
+static bool kv_ram_write_file(struct ds4_kvstore_ram *r, const kv_ram_entry *m,
+                              const char *tmp) {
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (uint64_t off = 0; ok && off < m->e.file_size;) {
+        pthread_mutex_lock(&r->mu);
+        const bool stop = r->stop;
+        ok = !m->discard;
+        pthread_mutex_unlock(&r->mu);
+#ifdef __APPLE__
+        if (stop) setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_DEFAULT);
+#else
+        (void)stop;
+#endif
+        const uint64_t left = m->e.file_size - off, step = 64ull << 10;
+        const ssize_t n = ok ? write(fd, m->buf + off, (size_t)(left < step ? left : step)) : 0;
+        if (n > 0) off += (uint64_t)n;
+        else if (n == 0 || errno != EINTR) ok = false;
+    }
+    if (close(fd) != 0) ok = false;
+    return ok;
+}
+
+static void *kv_ram_writer_main(void *arg) {
+    struct ds4_kvstore_ram *r = arg;
+#ifdef __APPLE__
+    /* The engine may be streaming experts from the same SSD: let it go first. */
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
+#endif
+    pthread_mutex_lock(&r->mu);
+    for (;;) {
+        kv_ram_entry *m = NULL;
+        for (int i = 0; i < r->len && !m; i++)
+            if (r->v[i]->state == KV_RAM_QUEUED) m = r->v[i];
+        if (!m) {
+            if (r->stop) break;
+            pthread_cond_wait(&r->cv, &r->mu);
+            continue;
+        }
+        m->state = KV_RAM_WRITING;
+        pthread_mutex_unlock(&r->mu);
+
+        kv_buf tmpb = {0};
+        /* Not the name a direct save of the same checkpoint uses. */
+        kv_buf_printf(&tmpb, "%s.tmp.%ld.ram", m->e.path, (long)getpid());
+        char *tmp = kv_buf_take(&tmpb);
+        const double t0 = kv_now_sec();
+        bool ok = kv_ram_write_file(r, m, tmp);
+
+        pthread_mutex_lock(&r->mu);
+        const bool discard = m->discard;
+        ok = ok && !discard && rename(tmp, m->e.path) == 0;
+        if (!ok) unlink(tmp);
+        kv_logf(r->kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache %s tokens=%u hits=%u size=%.2f MiB write=%.1f ms file=%s",
+                kv_log_name(r->kc),
+                ok ? "moved from RAM to disk" :
+                discard ? "dropped while moving to disk" : "failed to move to disk",
+                m->e.tokens, m->e.hits,
+                (double)m->e.file_size / (1024.0 * 1024.0),
+                (kv_now_sec() - t0) * 1000.0, m->e.path);
+        m->failed = !ok;
+        m->state = ok || discard ? KV_RAM_DONE : KV_RAM_IDLE;
+        free(tmp);
+    }
+    pthread_mutex_unlock(&r->mu);
+    return NULL;
+}
+
+/* With mu held.  Makes room on disk and hands the entry to the writer. */
+static bool kv_ram_queue(ds4_kvstore *kc, kv_ram_entry *m) {
+    if (m->state != KV_RAM_IDLE) return true;
+    if (m->failed || !ds4_kvstore_file_size_fits(kc, m->e.text_bytes,
+                                                 m->e.payload_bytes, 0, NULL, NULL))
+        return false;
+    ds4_kvstore_evict(kc, NULL, m->e.file_size, NULL);
+    m->state = KV_RAM_QUEUED;
+    pthread_cond_signal(&kc->ram->cv);
+    return true;
+}
+
+/* False when the checkpoint has to go straight to disk: it would fill more than
+ * half of the tier, or the space it needs is still being written out. */
+static bool kv_ram_make_room(ds4_kvstore *kc, uint64_t need) {
+    struct ds4_kvstore_ram *r = kc->ram;
+    if (!r || need > r->budget / 2) return false;
+    pthread_mutex_lock(&r->mu);
+    kv_ram_reap(r);
+    uint64_t leaving = 0;
+    for (int i = 0; i < r->len; i++)
+        if (r->v[i]->state != KV_RAM_IDLE) leaving += r->v[i]->e.file_size;
+    for (int i = 0; i < r->len && r->bytes - leaving + need > r->budget;) {
+        kv_ram_entry *m = r->v[i];
+        if (m->state != KV_RAM_IDLE) {
+            i++;
+        } else if ((m->e.hits > 0 || (int)m->e.tokens >= kc->opt.ram_keep_tokens) &&
+                   kv_ram_queue(kc, m)) {
+            leaving += m->e.file_size;
+            i++;
+        } else {
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache evicted reason=ram-cache-full tokens=%u hits=%u size=%.2f MiB",
+                    kv_log_name(kc), m->e.tokens, m->e.hits,
+                    (double)m->e.file_size / (1024.0 * 1024.0));
+            kv_ram_remove(r, i);
+        }
+    }
+    const bool fits = r->bytes + need <= r->budget;
+    pthread_mutex_unlock(&r->mu);
+    return fits;
+}
+
+/* With mu held. */
+static int kv_ram_index(const struct ds4_kvstore_ram *r, const char *path) {
+    for (int i = 0; i < r->len; i++)
+        if (!r->v[i]->discard && r->v[i]->state != KV_RAM_DONE &&
+            !strcmp(r->v[i]->e.path, path)) return i;
+    return -1;
+}
+
+/* With mu held.  Returns the hits of the entry removed. */
+static uint32_t kv_ram_drop(struct ds4_kvstore_ram *r, int i) {
+    const uint32_t hits = r->v[i]->e.hits;
+    if (r->v[i]->state == KV_RAM_WRITING) r->v[i]->discard = true;
+    else kv_ram_remove(r, i);
+    return hits;
+}
+
+/* Takes buf, the content of the file. */
+static bool kv_ram_insert(ds4_kvstore *kc, const char *path, const char sha[41],
+                          uint8_t *buf, uint64_t len) {
+    struct ds4_kvstore_ram *r = kc->ram;
+    kv_ram_entry *m = kv_xmalloc(sizeof(*m));
+    memset(m, 0, sizeof(*m));
+    uint32_t text_bytes = 0;
+    FILE *fp = fmemopen(buf, (size_t)len, "rb");
+    const bool ok = fp && ds4_kvstore_read_header(fp, &m->e, &text_bytes);
+    if (fp) fclose(fp);
+    if (!ok) {
+        free(m);
+        return false;
+    }
+    memcpy(m->e.sha, sha, 41);
+    m->e.path = kv_xstrdup(path);
+    m->e.file_size = len;
+    m->buf = buf;
+    pthread_mutex_lock(&r->mu);
+    const int old = kv_ram_index(r, path);
+    if (old >= 0) m->e.hits = kv_ram_drop(r, old);
+    if (r->len == r->cap) {
+        r->cap = r->cap ? 2 * r->cap : 64;
+        r->v = kv_xrealloc(r->v, (size_t)r->cap * sizeof(r->v[0]));
+    }
+    r->v[r->len++] = m;
+    r->bytes += len;
+    if (m->e.hits > 0) (void)kv_ram_queue(kc, m);
+    pthread_mutex_unlock(&r->mu);
+    return true;
+}
+
+/* The entry was just loaded: make it the most recent and send it to disk. */
+static void kv_ram_reused(ds4_kvstore *kc, kv_ram_entry *m) {
+    struct ds4_kvstore_ram *r = kc->ram;
+    pthread_mutex_lock(&r->mu);
+    if (m->state == KV_RAM_IDLE) {
+        m->e.hits++;
+        m->e.last_used = (uint64_t)time(NULL);
+        ds4_kvstore_fill_header(m->buf, m->e.model_id, m->e.quant_bits,
+                                m->e.reason, m->e.ext_flags, m->e.tokens,
+                                m->e.hits, m->e.ctx_size, m->e.created_at,
+                                m->e.last_used, m->e.payload_bytes);
+        (void)kv_ram_queue(kc, m);
+    }
+    for (int i = 0; i < r->len - 1; i++) {
+        if (r->v[i] != m) continue;
+        memmove(r->v + i, r->v + i + 1, (size_t)(r->len - i - 1) * sizeof(r->v[0]));
+        r->v[r->len - 1] = m;
+        break;
+    }
+    pthread_mutex_unlock(&r->mu);
+}
+
+static kv_ram_entry *kv_ram_get(const ds4_kvstore *kc, const char *path) {
+    struct ds4_kvstore_ram *r = kc->ram;
+    if (!r) return NULL;
+    pthread_mutex_lock(&r->mu);
+    const int i = kv_ram_index(r, path);
+    kv_ram_entry *m = i >= 0 ? r->v[i] : NULL;
+    pthread_mutex_unlock(&r->mu);
+    return m;
+}
+
+bool ds4_kvstore_parse_space(const char *s, uint64_t *bytes) {
+    if (!s || !isdigit((unsigned char)s[0])) return false;
+    char *end = NULL;
+    errno = 0;
+    const unsigned long long n = strtoull(s, &end, 10);
+    const int shift = !strcasecmp(end, "gb") ? 30 : 20;
+    if (errno || n > (UINT64_MAX >> shift)) return false;
+    if (strcasecmp(end, "gb") && strcasecmp(end, "mb") && (n || *end)) return false;
+    *bytes = (uint64_t)n << shift;
+    return true;
+}
+
+bool ds4_kvstore_enable_ram(ds4_kvstore *kc, uint64_t bytes) {
+    if (!kc->enabled || kc->ram || bytes == 0) return false;
+    struct ds4_kvstore_ram *r = kv_xmalloc(sizeof(*r));
+    memset(r, 0, sizeof(*r));
+    r->kc = kc;
+    r->budget = bytes;
+    pthread_mutex_init(&r->mu, NULL);
+    pthread_cond_init(&r->cv, NULL);
+    if (pthread_create(&r->thread, NULL, kv_ram_writer_main, r) != 0) {
+        kv_logf(kc, DS4_KVSTORE_LOG_WARNING,
+                "%s: KV RAM cache disabled: cannot start its writer thread",
+                kv_log_name(kc));
+        pthread_cond_destroy(&r->cv);
+        pthread_mutex_destroy(&r->mu);
+        free(r);
+        return false;
+    }
+    kc->ram = r;
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: KV RAM cache (budget=%llu MiB, to disk on first reuse or from %d tokens)",
+            kv_log_name(kc), (unsigned long long)(bytes >> 20), kc->opt.ram_keep_tokens);
+    return true;
+}
+
+static bool kv_ram_forget(ds4_kvstore *kc, const char *path) {
+    if (!kc->ram) return false;
+    pthread_mutex_lock(&kc->ram->mu);
+    const int i = kv_ram_index(kc->ram, path);
+    if (i >= 0) (void)kv_ram_drop(kc->ram, i);
+    pthread_mutex_unlock(&kc->ram->mu);
+    return i >= 0;
+}
+
+bool ds4_kvstore_discard(ds4_kvstore *kc, const char *path) {
+    const bool found = kv_ram_forget(kc, path);
+    return unlink(path) == 0 || found;
+}
+
+/* What was not reused goes the same way as when the tier is full. */
+static void kv_ram_close(ds4_kvstore *kc) {
+    struct ds4_kvstore_ram *r = kc->ram;
+    if (!r) return;
+    pthread_mutex_lock(&r->mu);
+    for (int i = 0; i < r->len; i++)
+        if (r->v[i]->e.hits > 0 || (int)r->v[i]->e.tokens >= kc->opt.ram_keep_tokens)
+            (void)kv_ram_queue(kc, r->v[i]);
+    r->stop = true;
+    pthread_cond_signal(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    pthread_join(r->thread, NULL);
+    while (r->len > 0) kv_ram_remove(r, r->len - 1);
+    free(r->v);
+    pthread_cond_destroy(&r->cv);
+    pthread_mutex_destroy(&r->mu);
+    free(r);
+    kc->ram = NULL;
+}
+
 void ds4_kvstore_close(ds4_kvstore *kc) {
+    kv_ram_close(kc);
     ds4_kvstore_clear(kc);
     free(kc->dir);
     memset(kc, 0, sizeof(*kc));
@@ -1072,18 +1396,24 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         .ctx_size = (uint32_t)ds4_session_ctx(session),
         .reject_different_quant = kc->reject_different_quant,
     };
-    ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
+    uint8_t *ram = NULL;
+    if (!staged.path && reason_code != DS4_KVSTORE_REASON_SHUTDOWN &&
+        kv_ram_make_room(kc, est_file_bytes))
+        ram = malloc((size_t)est_file_bytes + 1); /* fmemopen adds a NUL */
+    if (!ram) ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
 
     kv_buf tmpb = {0};
     kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
     char *tmp = kv_buf_take(&tmpb);
     const double save_t0 = kv_now_sec();
-    FILE *fp = fopen(tmp, "wb");
+    FILE *fp = ram ? fmemopen(ram, (size_t)est_file_bytes + 1, "wb") :
+                     fopen(tmp, "wb");
     if (!fp) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache failed to create %s: %s save=%.1f ms",
                 kv_log_name(kc), tmp, strerror(errno),
                 (kv_now_sec() - save_t0) * 1000.0);
+        free(ram);
         ds4_session_payload_file_free(&staged);
         free(tmp);
         free(text);
@@ -1138,9 +1468,14 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         final_size_over_budget = true;
         ok = false;
     }
-    if (ok && rename(tmp, path) != 0) {
+    if (ram) {
+        ok = ok && kv_ram_insert(kc, path, sha, ram, final_file_bytes);
+        if (!ok) free(ram);
+    } else if (ok && rename(tmp, path) != 0) {
         saved_errno = errno;
         ok = false;
+    } else if (ok) {
+        (void)kv_ram_forget(kc, path); /* or its copy would be written again */
     }
     const double save_ms = (kv_now_sec() - save_t0) * 1000.0;
     if (!ok) {
@@ -1168,17 +1503,17 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                      saved_errno ? strerror(saved_errno) :
                      (save_err[0] ? save_err : "unknown error"));
         }
-        unlink(tmp);
+        if (!ram) unlink(tmp);
     } else {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                "%s: kv cache stored tokens=%d trimmed=%d reason=%s key=%s size=%.2f MiB save=%.1f ms",
+                "%s: kv cache stored tokens=%d trimmed=%d reason=%s key=%s size=%.2f MiB save=%.1f ms%s",
                 kv_log_name(kc),
                 store_tokens.len,
                 original_len - store_tokens.len,
                 reason,
                 text_override ? (cache_text_key ? cache_text_key : "visible-transcript") : "token-text",
                 (double)(DS4_KVSTORE_FIXED_HEADER + 4ull + text_len + payload_bytes + trailer_bytes) / (1024.0 * 1024.0),
-                save_ms);
+                save_ms, ram ? " in=ram" : "");
     }
     ds4_session_payload_file_free(&staged);
     free(tmp);
@@ -1225,7 +1560,23 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                  int model_id, int quant_bits, int ctx_size) {
     if (!prompt_text) return -1;
     const size_t prompt_bytes = strlen(prompt_text);
+    if (kc->ram) {
+        /* Before the directory scan, so an entry on its way to disk is found. */
+        pthread_mutex_lock(&kc->ram->mu);
+        kv_ram_reap(kc->ram);
+        pthread_mutex_unlock(&kc->ram->mu);
+    }
     kv_cache_refresh(kc);
+    if (kc->ram) {
+        pthread_mutex_lock(&kc->ram->mu);
+        for (int i = 0; i < kc->ram->len; i++) {
+            if (kc->ram->v[i]->discard) continue;
+            ds4_kvstore_entry e = kc->ram->v[i]->e;
+            e.path = kv_xstrdup(e.path);
+            kv_cache_push(kc, e);
+        }
+        pthread_mutex_unlock(&kc->ram->mu);
+    }
     int best = -1;
     for (int i = 0; i < kc->len; i++) {
         ds4_kvstore_entry *e = &kc->entry[i];
@@ -1268,7 +1619,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     ds4_kvstore_entry e = kc->entry[idx];
     char *path = kv_xstrdup(e.path);
     const double load_t0 = kv_now_sec();
-    FILE *fp = fopen(path, "rb");
+    kv_ram_entry *ram = kv_ram_get(kc, path);
+    FILE *fp = ram ? fmemopen(ram->buf, (size_t)ram->e.file_size, "rb") :
+                     fopen(path, "rb");
     if (!fp) {
         free(path);
         return 0;
@@ -1333,7 +1686,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
             }
         } else {
             ds4_session_invalidate(session);
-            unlink(path);
+            (void)ds4_kvstore_discard(kc, path);
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                     "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                     kv_log_name(kc),
@@ -1358,13 +1711,15 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
         const double load_ms = (kv_now_sec() - load_t0) * 1000.0;
         kc->continued_last_store_tokens = loaded;
         const char *key_kind = ds4_kvstore_key_kind(hdr.ext_flags);
-        ds4_kvstore_touch_file(path, hdr.hits + 1);
+        if (ram) kv_ram_reused(kc, ram);
+        else ds4_kvstore_touch_file(path, hdr.hits + 1);
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                "%s: kv cache hit text%s%s tokens=%d text=%u quant=%u key=%s load=%.1f ms file=%s",
+                "%s: kv cache hit text%s%s tokens=%d text=%u quant=%u key=%s load=%.1f ms%s file=%s",
                 kv_log_name(kc),
                 responses_protocol ? " " : "",
                 responses_protocol ? "RESPPROTO" : "",
-                loaded, text_bytes, hdr.quant_bits, key_kind, load_ms, path);
+                loaded, text_bytes, hdr.quant_bits, key_kind, load_ms,
+                ram ? " from=ram" : "", path);
         if (result) {
             result->tokens = loaded;
             result->text_bytes = text_bytes;

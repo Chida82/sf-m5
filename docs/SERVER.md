@@ -97,6 +97,13 @@ the live token prefix, then compatible rendered-text prefixes from disk, and
 prefills the new suffix. With multiple slots, each slot has its own live state;
 disk is the additional persistence layer, not the only way to retain sessions.
 
+Most checkpoints are never read again, and writing them wears the SSD. With
+`--kv-ram-space 8GB` (or `512MB`; default 0, off) new ones stay in RAM and
+reach the disk only when they are reused, when they are 20000 tokens or longer
+and have to leave RAM, or when they are too large for it. The live conversation
+is still saved at shutdown; other short checkpoints not reused by then are
+lost. The space is taken as it fills, from the same memory the GPU uses.
+
 TP cache loading rebuilds the saved token prefix on both ranks. It is not an
 instantaneous restoration of both GPUs. Pipeline loading redistributes the
 saved layer state over its route.
