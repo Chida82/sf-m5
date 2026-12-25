@@ -232,6 +232,12 @@ FX_WANT="t2-flash-q2 needs $H/.sf/t2-flash/serve/gguf/T-Q2.gguf, which is missin
 check "start without the variant's model points to update" refused start t2-flash-q2
 mkdir -p "$H/.sf/t2-flash/serve/gguf"
 : >"$H/.sf/t2-flash/serve/gguf/T-Q2.gguf"
+L="$H/Library/Logs/sf/t2-flash"
+mkdir -p "$H/Library/Logs/sf"
+echo small >"$L.out.log"
+for n in 1 2 3 4 5 6 7 8 9; do echo "old $n" | gzip >"$L.err.log.$n.gz"; done
+echo first >"$L.err.log"
+dd if=/dev/zero of="$L.err.log" bs=1 count=1 seek=52428800 conv=notrunc 2>/dev/null
 stub_start() {
     fx start t2-flash-q2 >/dev/null &&
         [ "$(cat "$H/.sf/t2-flash/variant")" = q2 ] &&
@@ -239,6 +245,15 @@ stub_start() {
         grep -q '^kickstart ' "$tmp/launchctl.log"
 }
 check "start <model>-<variant> writes its agent and records it" stub_start
+rotated() {
+    [ ! -e "$L.err.log" ] && [ "$(gzip -dc "$L.err.log.1.gz" | head -n 1)" = first ] || return 1
+    for n in 1 2 3 4 5 6 7 8; do
+        [ "$(gzip -dc "$L.err.log.$((n + 1)).gz")" = "old $n" ] || return 1
+    done
+    [ "$(ls "$H/Library/Logs/sf" | grep -c err.log)" = 9 ] &&
+        [ "$(cat "$L.out.log")" = small ] && [ ! -e "$L.out.log.1.gz" ]
+}
+check "start compresses a log over 50 MiB and leaves a small one, nine copies kept" rotated
 echo '	pid = 4242' >"$tmp/state"
 FX_WANT="t2-flash is running t2-flash-q2 (pid 4242); to switch run: sfctl restart t2-flash-q4"
 check "start of another variant while running refused" refused start t2-flash-q4
