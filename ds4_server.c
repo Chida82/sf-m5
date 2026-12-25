@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -37,6 +38,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -9982,6 +9984,69 @@ static void server_log(ds4_log_type type, const char *fmt, ...) {
     pthread_mutex_unlock(&server_log_mu);
 }
 
+#ifdef __APPLE__
+#define SERVER_LOG_COPIES 9
+#define SERVER_LOG_CHECK_SECONDS (24 * 60 * 60)
+
+/* Compresses <path>.0, a log already set aside, and numbers it .1.gz. */
+static void server_log_archive(const char *path) {
+    char from[PATH_MAX + 16], to[PATH_MAX + 16];
+    snprintf(from, sizeof(from), "%s.0", path);
+    if (access(from, F_OK) != 0) return;
+    char *argv[] = {"gzip", "-f", from, NULL}, *envp[] = {NULL};
+    pid_t pid;
+    int status = -1;
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    /* Do not let gzip inherit the listening socket. */
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    const int rc = posix_spawn(&pid, "/usr/bin/gzip", NULL, &attr, argv, envp);
+    posix_spawnattr_destroy(&attr);
+    if (rc == 0)
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (rc != 0 || status != 0) {
+        server_log(DS4_LOG_WARNING, "ds4-server: could not compress %s, will retry", from);
+        return;
+    }
+    for (int n = SERVER_LOG_COPIES - 1; n >= 0; n--) {
+        snprintf(from, sizeof(from), "%s.%d.gz", path, n);
+        snprintf(to, sizeof(to), "%s.%d.gz", path, n + 1);
+        (void)rename(from, to);
+    }
+}
+
+/* When fd is a file larger than max_bytes, sets it aside and goes on writing
+ * to a new one with the same name. */
+static void server_log_rotate(int fd, uint64_t max_bytes) {
+    char path[PATH_MAX], old[PATH_MAX + 16];
+    struct stat st, named;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        fcntl(fd, F_GETPATH, path) != 0 ||
+        stat(path, &named) != 0 || named.st_ino != st.st_ino) return;
+    server_log_archive(path); /* left by an interrupted rotation */
+    snprintf(old, sizeof(old), "%s.0", path);
+    if ((uint64_t)st.st_size <= max_bytes || access(old, F_OK) == 0 ||
+        rename(path, old) != 0) return;
+    const int fresh = open(path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0644);
+    if (fresh < 0 || dup2(fresh, fd) < 0) {
+        (void)rename(old, path);
+        if (fresh >= 0) close(fresh);
+        return;
+    }
+    close(fresh);
+    server_log_archive(path);
+}
+
+static void *server_log_rotate_main(void *arg) {
+    const uint64_t max_bytes = *(const uint64_t *)arg;
+    for (;;) {
+        server_log_rotate(STDERR_FILENO, max_bytes);
+        sleep(SERVER_LOG_CHECK_SECONDS);
+    }
+    return NULL;
+}
+#endif
+
 typedef struct job job;
 typedef struct server_slot server_slot;
 
@@ -15545,6 +15610,7 @@ typedef struct {
     const char *kv_disk_dir;
     uint64_t kv_disk_space_mb;
     uint64_t kv_ram_bytes;
+    uint64_t log_max_bytes;
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
     bool disable_exact_dsml_tool_replay;
@@ -15773,6 +15839,8 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--log-max-mb")) {
+            c.log_max_bytes = (uint64_t)parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg) << 20;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
@@ -15928,6 +15996,13 @@ int main(int argc, char **argv) {
                    cfg.chdir_path, strerror(errno));
         return 1;
     }
+
+#ifdef __APPLE__
+    pthread_t log_thread;
+    if (cfg.log_max_bytes &&
+        pthread_create(&log_thread, NULL, server_log_rotate_main, &cfg.log_max_bytes) == 0)
+        pthread_detach(log_thread);
+#endif
 
     cfg.engine.context_size = cfg.ctx_size;
     cfg.engine.placement_ctx_hint = cfg.ctx_size;
@@ -23146,7 +23221,47 @@ static void test_deepseek41_live_result_order(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+#ifdef __APPLE__
+static void test_server_log_rotation(void) {
+    char tmpl[] = "/tmp/ds4-log-test.XXXXXX", path[128], cmd[256];
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    snprintf(path, sizeof(path), "%s/err.log", dir);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(write(fd, "small\n", 6) == 6);
+    server_log_rotate(fd, 8); /* not over the limit */
+    snprintf(cmd, sizeof(cmd), "[ $(ls %s | wc -l) -eq 1 ]", dir);
+    TEST_ASSERT(system(cmd) == 0);
+    for (int i = 1; i <= 11; i++) {
+        char line[32];
+        const int n = snprintf(line, sizeof(line), "run number %d\n", i);
+        TEST_ASSERT(write(fd, line, (size_t)n) == n);
+        server_log_rotate(fd, 8);
+    }
+    TEST_ASSERT(write(fd, "now\n", 4) == 4);
+    /* The current file and nine copies: runs 3 to 11, .1 the newest. */
+    snprintf(cmd, sizeof(cmd), "cd %s && [ $(ls | wc -l) -eq 10 ] && [ \"$(cat err.log)\" = now ] && "
+             "for n in 1 2 3 4 5 6 7 8 9; do "
+             "[ \"$(gzip -dc err.log.$n.gz)\" = \"run number $((12 - n))\" ] || exit 1; done", dir);
+    TEST_ASSERT(system(cmd) == 0);
+    /* An interrupted rotation is finished at the next check. */
+    snprintf(cmd, sizeof(cmd), "echo cut >%s.0", path);
+    TEST_ASSERT(system(cmd) == 0);
+    server_log_rotate(fd, 8);
+    snprintf(cmd, sizeof(cmd), "[ \"$(gzip -dc %s.1.gz)\" = cut ] && [ ! -e %s.0 ]", path, path);
+    TEST_ASSERT(system(cmd) == 0);
+    close(fd);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    TEST_ASSERT(system(cmd) == 0);
+}
+#endif
+
 static void ds4_server_unit_tests_run(void) {
+#ifdef __APPLE__
+    test_server_log_rotation();
+#endif
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
     test_deepseek41_anthropic_results();

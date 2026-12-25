@@ -303,23 +303,6 @@ boost_check() {
     esac
 }
 
-# The service only appends to its logs. Past 50 MiB, compress the log to .1.gz
-# and start afresh, keeping nine copies, .1 the newest. A failure here must not
-# stop the start.
-rotate_logs() {
-    for f in "$LOGS/$1.out.log" "$LOGS/$1.err.log"; do
-        [ -n "$(find "$f" -size +50M 2>/dev/null)" ] || continue
-        gzip -f "$f" || {
-            echo "sfctl: could not compress $f, left as it is" >&2
-            continue
-        }
-        for n in 8 7 6 5 4 3 2 1; do
-            [ ! -e "$f.$n.gz" ] || mv -f "$f.$n.gz" "$f.$((n + 1)).gz" || :
-        done
-        mv -f "$f.gz" "$f.1.gz" || :
-    done
-}
-
 # $1 model, $2 variant (required when the config lists variants).
 cmd_start() {
     need_installed "$1"
@@ -343,7 +326,6 @@ cmd_start() {
         echo "$2" >"$(home_dir "$1")/variant"
     fi
     mkdir -p "$LOGS"
-    rotate_logs "$1"
     loaded "$1" || launchctl bootstrap "$DOMAIN" "$(plist_path "$1")"
     launchctl kickstart -k "$(target "$1")"
     echo "$(svc "$1" "$2") starting on 127.0.0.1:$SF_PORT; watch the load with: sfctl follow $1"

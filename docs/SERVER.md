@@ -119,6 +119,13 @@ Quantization variants may share compatible prefixes. Add
 Cache files contain prompt text and model state: treat the directory as
 private. It is disposable; stop the server before clearing it.
 
+## Log files
+
+The server logs to stderr. With `--log-max-mb N`, when stderr is a file it is
+checked at startup and every 24 hours: past N MB it becomes `<log>.1.gz` and the
+server goes on in a new file. At most 10 files are kept, the current one and nine
+copies, `.9.gz` the oldest. Read them with `zless`, search them with `zgrep`.
+
 ## Tool history and debugging
 
 The server preserves sampled tool blocks and assigns

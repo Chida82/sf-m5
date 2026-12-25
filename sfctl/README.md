@@ -105,13 +105,9 @@ sfctl logs <model> 200
 sfctl stop <model>
 ```
 
-Logs go to `~/Library/Logs/sf/<model>.out.log` and `.err.log`. `start` and
-`restart` compress one larger than 50 MiB to `<log>.1.gz` and begin a new one.
-At most 10 files per log are kept: the current one and nine copies, `.1.gz` the
-newest and `.9.gz` the oldest. Read them with `zless`, search them with `zgrep`.
-
-The service itself (model files, context, cache, speculation, steering, boost)
-is described in the comments at the top of `sfctl/sf-<model>.conf`.
+Logs go to `~/Library/Logs/sf/<model>.out.log` and `.err.log`. The service
+itself (model files, context, cache, speculation, steering, boost) is described
+in the comments at the top of `sfctl/sf-<model>.conf`.
 
 ## Variants
 
