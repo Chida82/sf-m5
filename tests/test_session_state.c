@@ -308,6 +308,113 @@ static void test_m5_greedy_scores(void) {
     ds4_gpu_cleanup();
     g_ds4_shape = saved;
 }
+/* Decode read-ahead: a guess may only take a slot nobody needs, a right one is
+ * used once it is read and a wrong or failed one never becomes a hit. */
+static void test_m5_read_ahead(void) {
+    enum { SLOTS = 32, UP = 64, DOWN = 32, NE = 16, K = 4 };
+    const ds4_shape saved = g_ds4_shape;
+    const ds4_mistral5_cfg cfg = g_ds4_m5;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    g_ds4_m5.router_bias_logit = true;
+    assert(DS4_N_EXPERT == NE && DS4_N_EXPERT_USED == K && ds4_gpu_init());
+
+    /* One layer on disk: every byte of expert e's up is e, of its down 100 + e. */
+    uint8_t disk[NE * (UP + DOWN)];
+    for (int e = 0; e < NE; e++) {
+        memset(disk + e * UP, e, UP);
+        memset(disk + NE * UP + e * DOWN, 100 + e, DOWN);
+    }
+    FILE *f = tmpfile();
+    assert(f && fwrite(disk, 1, sizeof(disk), f) == sizeof(disk) && fflush(f) == 0);
+    float bias[NE] = {0};
+    const ds4_model m = {.map = (const uint8_t *)bias, .size = sizeof(bias)};
+    ds4_tensor up = {.abs_offset = 0}, down = {.abs_offset = NE * UP};
+    ds4_tensor probs_b = {.type = DS4_TENSOR_F32};
+    const ds4_layer_weights l = {.ffn_up_exps = &up, .ffn_down_exps = &down, .ffn_exp_probs_b = &probs_b};
+
+    ds4_m5_gpu_graph g = {.ssd_streaming = true, .ssd_direct_ptr = true, .ssd_direct_fd = -1,
+        .ssd_fd = fileno(f), .ssd_n_slots = SLOTS, .ssd_free_next = SLOTS, .ssd_clock = 5,
+        .ssd_up_exp_bytes = UP, .ssd_dn_exp_bytes = DOWN, .ssd_lru_head = -1, .ssd_lru_tail = -1};
+    g.ssd_up_pool = ds4_gpu_tensor_alloc(SLOTS * UP);
+    g.ssd_dn_pool = ds4_gpu_tensor_alloc(SLOTS * DOWN);
+    g.ssd_slots_gpu = ds4_gpu_tensor_alloc(2 * K * sizeof(int32_t));
+    g.ssd_guess_logits = ds4_gpu_tensor_alloc(2 * NE * sizeof(float));
+    g.ssd_slot_key = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_slot_lru = xcalloc(SLOTS, sizeof(uint64_t));
+    g.ssd_lru_prev = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_lru_next = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_layer_slot = xmalloc(3 * NE * sizeof(int32_t));
+    g.ssd_top_idx_host = xmalloc(2 * K * sizeof(int32_t));
+    g.ssd_slots_host = xmalloc(2 * K * sizeof(int32_t));
+    g.ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g.ssd_early));
+    for (uint32_t i = 0; i < M5_SSD_EARLY; i++) g.ssd_early[i].slot = -1;
+    for (int i = 0; i < 3 * NE; i++) g.ssd_layer_slot[i] = -1;
+    /* A full cache, oldest slot first: two experts the GPU is using, one that
+     * layer 1 already has, then experts of layers 0 and 2. */
+    for (int s = 0; s < SLOTS; s++) {
+        const int il = s == 2 ? 1 : s < 16 ? 0 : 2, e = s == 2 ? 0 : s % NE;
+        g.ssd_slot_key[s] = il << 16 | e;
+        g.ssd_layer_slot[il * NE + e] = s;
+        g.ssd_slot_lru[s] = s < 2 ? g.ssd_clock : 1;
+        m5_ssd_lru_insert_head(&g, s);
+    }
+
+    /* Layer 1 will probably choose 0 (in RAM), 3, 5 and 9 (9 for one row only). */
+    float *logits = ds4_gpu_tensor_contents(g.ssd_guess_logits);
+    memset(logits, 0, 2 * NE * sizeof(float));
+    logits[0] = logits[NE] = 9;
+    logits[3] = logits[NE + 3] = 8;
+    logits[5] = logits[NE + 5] = 7;
+    logits[9] = 6;
+    m5_ssd_early_start(&g, &m, &l, 1, 2);
+    assert(g.ssd_predicted == 3);
+    for (int s = 0; s < 3; s++) assert(g.ssd_slot_key[s] >= 0);  /* in use, or layer 1's */
+    int32_t taken[3], n = 0;
+    for (uint32_t i = 0; i < M5_SSD_EARLY; i++) {
+        const m5_ssd_early *a = &g.ssd_early[i];
+        if (a->slot < 0) continue;
+        assert(n < 3 && a->layer == 1 && g.ssd_layer_slot[NE + a->expert] < 0);
+        assert(g.ssd_slot_key[a->slot] < 0 && g.ssd_slot_lru[a->slot] == UINT64_MAX);
+        taken[n++] = a->slot;
+    }
+    assert(n == 3 && taken[0] != taken[1] && taken[1] != taken[2] && taken[0] != taken[2]);
+
+    /* The router takes 0, 3 and 5 as guessed, 12 instead of 9. */
+    const int32_t real[2 * K] = {3, 0, 12, 5, 5, 3, 0, 12};
+    memcpy(g.ssd_top_idx_host, real, sizeof(real));
+    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 2, NULL, NULL, NULL, false));
+    assert(g.ssd_useful == 2 && g.ssd_misses == 1);
+    const uint8_t *u = ds4_gpu_tensor_contents(g.ssd_up_pool), *d = ds4_gpu_tensor_contents(g.ssd_dn_pool);
+    for (int i = 0; i < 2 * K; i++) {
+        const int32_t s = g.ssd_slots_host[i];
+        assert(s == g.ssd_layer_slot[NE + real[i]] && g.ssd_slot_key[s] == (1 << 16 | real[i]));
+        if (real[i] == 0) continue; /* was in RAM before the test */
+        assert(u[s * UP] == real[i] && u[s * UP + UP - 1] == real[i]);
+        assert(d[s * DOWN] == 100 + real[i] && d[s * DOWN + DOWN - 1] == 100 + real[i]);
+    }
+    assert(m5_ssd_early_end(&g, false));
+    assert(g.ssd_layer_slot[NE + 9] < 0 && g.ssd_slot_key[g.ssd_lru_tail] < 0);
+    for (uint32_t i = 0; i < M5_SSD_EARLY; i++) assert(g.ssd_early[i].slot < 0);
+
+    /* The same guess, but its read fails: the pass fails and a retry reads again. */
+    g.ssd_layer_slot[NE + 3] = g.ssd_slot_key[g.ssd_slots_host[0]] = -1;
+    up.abs_offset = 1 << 20;
+    m5_ssd_early_start(&g, &m, &l, 1, 1);
+    assert(m5_ssd_early_find(&g, 1, 3));
+    up.abs_offset = 0;
+    assert(!m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false));
+    assert(g.ssd_layer_slot[NE + 3] < 0);
+    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false));
+    assert(u[g.ssd_layer_slot[NE + 3] * UP] == 3);
+    assert(m5_ssd_early_end(&g, false));
+
+    fclose(f);
+    m5_graph_free(&g);
+    ds4_gpu_cleanup();
+    g_ds4_m5 = cfg;
+    g_ds4_shape = saved;
+    puts("m5 decode read-ahead: ok");
+}
 #endif
 int main(void) {
     /* sf-ablate(tests): the DeepSeek KV snapshot, GPT-2/Qwen tokenizer, GLM, DSpark
@@ -318,6 +425,7 @@ int main(void) {
     test_m5_mtp_rewind();
 #ifndef DS4_NO_GPU
     test_m5_greedy_scores();
+    test_m5_read_ahead();
 #endif
     test_payload_tokens();
     puts("session state tests: ok");

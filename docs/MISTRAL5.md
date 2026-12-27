@@ -343,6 +343,11 @@ On Metal the SSD can write straight into cache slots the GPU isn't
 using.
 
 Guessing was much less useful when generating one token at a time.
+This child does it there too, later in the layer: the next router runs on a
+copy of the residual that already has the mixer and the shared expert, and up
+to eight likely misses are read while the GPU runs the routed experts. About
+three in four turn out to be needed.
+
 We start computing the experts we already have and read both matrices
 of each missing expert in parallel. Once all the up matrices arrive we
 can run the remaining up projections while the SSD is still reading the

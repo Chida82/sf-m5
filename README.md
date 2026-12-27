@@ -123,7 +123,17 @@ Where it comes from (numbers in brackets are changes in
   shared kernels save.
 - **MTP** brings nothing on the short code prompt: 13.9 tokens/s with it, 14.0
   without. Other prompts were not compared here.
-- Reading experts one layer early was tried and was slower (`102`).
+- **Reading ahead** (`120`, after the table's commit). While the GPU runs a
+  layer, the experts the next one will probably choose are already being read.
+  On the server with the options of `sfctl` (6400 experts, `--mtp`, 128K
+  context), greedy, the same text before and after, two runs each way:
+
+  | Answer | before t/s | after t/s | |
+  |---|---:|---:|---:|
+  | 24 tokens after a new prompt (8 prompts) | 12.6 | 14.5 | +15% |
+  | 256 tokens, code | 15.2 | 16.6 | +9% |
+  | 256 tokens, English prose | 15.9 | 16.9 | +6% |
+  | 256 tokens, Italian prose | 16.6 | 18.4 | +11% |
 
 ### Memory for the context
 

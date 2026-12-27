@@ -26052,6 +26052,10 @@ typedef struct {
     uint64_t        ssd_useful;
     double          ssd_wait_ms;
     double          ssd_io_ms;
+    /* Decode read-ahead: views of rows a pass of one or two tokens leaves free */
+    ds4_gpu_tensor *ssd_guess_R;      /* [2, WR * E] in R */
+    ds4_gpu_tensor *ssd_guess_logits; /* [2, NE] in router_logits */
+    struct m5_ssd_early *ssd_early;   /* [M5_SSD_EARLY] */
     /* Optional 2-rank Tensor Parallel (expert sharding + latent all-reduce) */
     uint32_t        tp_world;
     uint32_t        tp_rank;
@@ -29497,6 +29501,9 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_layer_slot);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
+    ds4_gpu_tensor_free(g->ssd_guess_R);
+    ds4_gpu_tensor_free(g->ssd_guess_logits);
+    free(g->ssd_early);
     if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
     free(g->ssd_stage_buf);
     memset(g, 0, sizeof(*g));
@@ -29747,42 +29754,172 @@ static void *m5_ssd_decode_read(void *arg) {
     return NULL;
 }
 
+static void m5_ssd_read_start(const ds4_m5_gpu_graph *g, m5_ssd_read *r, const ds4_layer_weights *l,
+                              bool down, uint32_t expert, int32_t slot) {
+    r->g = g;
+    r->bytes = down ? g->ssd_dn_exp_bytes : g->ssd_up_exp_bytes;
+    r->offset = (down ? l->ffn_down_exps : l->ffn_up_exps)->abs_offset + expert * r->bytes;
+    r->dst = (uint8_t *)ds4_gpu_tensor_contents(down ? g->ssd_dn_pool : g->ssd_up_pool) + slot * r->bytes;
+    r->running = pthread_create(&r->thread, NULL, m5_ssd_decode_read, r) == 0;
+    if (!r->running) m5_ssd_decode_read(r);
+}
+
+static bool m5_ssd_read_end(m5_ssd_read *r) {
+    if (r->running) pthread_join(r->thread, NULL);
+    r->running = false;
+    return r->ok;
+}
+
+/* Decode read-ahead: experts the next layer will probably choose, read while
+ * the GPU still runs this one. As with a prompt, a guess never replaces a
+ * routing decision: a wrong one only costs its read. The slot of a running
+ * read belongs to no expert and cannot be evicted. */
+#define M5_SSD_EARLY_ROW 8u
+#define M5_SSD_EARLY (2u * M5_SSD_EARLY_ROW)
+/* How far above the cut a guess must score, in standard deviations of the
+ * layer's scores. Lower reads more experts and wastes more of them. */
+#define M5_SSD_EARLY_MARGIN 0.25f
+
+typedef struct m5_ssd_early {
+    m5_ssd_read read[2]; /* up, down */
+    int32_t slot;        /* -1 when free */
+    int32_t route;       /* of the real choice, -1 until the router asks for it */
+    uint32_t layer, expert;
+} m5_ssd_early;
+
+static m5_ssd_early *m5_ssd_early_find(ds4_m5_gpu_graph *g, uint32_t il, uint32_t expert) {
+    for (uint32_t i = 0; i < M5_SSD_EARLY; i++) {
+        m5_ssd_early *a = &g->ssd_early[i];
+        if (a->slot >= 0 && a->layer == il && a->expert == expert) return a;
+    }
+    return NULL;
+}
+
+/* Take the slot for an expert of layer il: never one of the experts the GPU is
+ * using now, one still being read, or one layer il already has. */
+static m5_ssd_early *m5_ssd_early_take(ds4_m5_gpu_graph *g, uint32_t il, uint32_t expert) {
+    const uint32_t ne = DS4_N_EXPERT;
+    if (g->ssd_layer_slot[(size_t)il * ne + expert] >= 0 || m5_ssd_early_find(g, il, expert)) return NULL;
+    m5_ssd_early *a = NULL;
+    for (uint32_t i = 0; i < M5_SSD_EARLY && !a; i++)
+        if (g->ssd_early[i].slot < 0) a = &g->ssd_early[i];
+    if (!a) return NULL;
+    int32_t s;
+    if (g->ssd_free_next < g->ssd_n_slots) {
+        s = (int32_t)g->ssd_free_next++;
+        m5_ssd_lru_insert_head(g, s);
+    } else {
+        for (s = g->ssd_lru_tail; s >= 0; s = g->ssd_lru_prev[s])
+            if (g->ssd_slot_lru[s] < g->ssd_clock && ((uint32_t)g->ssd_slot_key[s] >> 16) != il) break;
+        if (s < 0) return NULL;
+        m5_ssd_lru_touch(g, s);
+    }
+    const int32_t old = g->ssd_slot_key[s];
+    if (old >= 0) g->ssd_layer_slot[(size_t)(old >> 16) * ne + (old & 0xffff)] = -1;
+    g->ssd_slot_key[s] = -1;
+    g->ssd_slot_lru[s] = UINT64_MAX;
+    *a = (m5_ssd_early){.slot = s, .route = -1, .layer = il, .expert = expert};
+    return a;
+}
+
+/* The router chose an expert that is being read: it owns the slot from now on,
+ * but only m5_ssd_early_end() makes the matrices safe to use. */
+static void m5_ssd_early_claim(ds4_m5_gpu_graph *g, uint32_t il, uint32_t expert, uint32_t route) {
+    m5_ssd_early *a = m5_ssd_early_find(g, il, expert);
+    if (!a || a->route >= 0) return;
+    a->route = (int32_t)route;
+    g->ssd_layer_slot[(size_t)il * DS4_N_EXPERT + expert] = a->slot;
+    g->ssd_slot_key[a->slot] = (int32_t)((il << 16) | expert);
+    g->ssd_useful++;
+}
+
+/* Wait for the claimed reads, or for the others and put their slots first in
+ * line to be replaced. */
+static bool m5_ssd_early_end(ds4_m5_gpu_graph *g, bool claimed) {
+    bool ok = true;
+    for (uint32_t i = 0; i < M5_SSD_EARLY; i++) {
+        m5_ssd_early *a = &g->ssd_early[i];
+        if (a->slot < 0 || (a->route >= 0) != claimed) continue;
+        const bool up = m5_ssd_read_end(&a->read[0]), down = m5_ssd_read_end(&a->read[1]);
+        if (claimed && !(up && down)) {
+            /* A failed read must not become a hit after a retry. */
+            g->ssd_layer_slot[(size_t)a->layer * DS4_N_EXPERT + a->expert] = -1;
+            g->ssd_slot_key[a->slot] = -1;
+            ok = false;
+        } else if (!claimed) {
+            g->ssd_slot_lru[a->slot] = 0;
+            m5_ssd_lru_demote(g, a->slot);
+        }
+        a->slot = -1;
+    }
+    return ok;
+}
+
+/* Read the likely misses of layer il. Its router has run on the residual as it
+ * was before the routed experts of the layer in front of it. */
+static void m5_ssd_early_start(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                               uint32_t il, uint32_t rows) {
+    const uint32_t ne = DS4_N_EXPERT, k = DS4_N_EXPERT_USED;
+    const float *logits = ds4_gpu_tensor_contents(g->ssd_guess_logits);
+    const float *bias = qwen4_ref_f32(m, l->ffn_exp_probs_b);
+    m5_ssd_early_end(g, false);
+    for (uint32_t row = 0; row < rows; row++, logits += ne) {
+        float score[DS4_MAX_EXPERT_USED + 1];
+        uint32_t id[DS4_MAX_EXPERT_USED + 1], n = 0;
+        double sum = 0, sum2 = 0;
+        for (uint32_t e = 0; e < ne; e++) {
+            const float s = (g_ds4_m5.router_bias_logit ? logits[e] : m5_sigmoidf(logits[e])) + bias[e];
+            sum += s;
+            sum2 += (double)s * s;
+            if (n <= k) n++;
+            else if (s <= score[k]) continue;
+            uint32_t at = n - 1;
+            for (; at > 0 && s > score[at - 1]; at--) { score[at] = score[at - 1]; id[at] = id[at - 1]; }
+            score[at] = s;
+            id[at] = e;
+        }
+        const double mean = sum / ne;
+        const float cut = 0.5f * (score[k - 1] + score[k]) +
+                          M5_SSD_EARLY_MARGIN * (float)sqrt(sum2 / ne - mean * mean);
+        for (uint32_t i = 0, started = 0; i < k && started < M5_SSD_EARLY_ROW && score[i] > cut; i++) {
+            m5_ssd_early *a = m5_ssd_early_take(g, il, id[i]);
+            if (!a) continue;
+            for (uint32_t down = 0; down < 2; down++)
+                m5_ssd_read_start(g, &a->read[down], l, down, id[i], a->slot);
+            started++;
+            g->ssd_predicted++;
+        }
+    }
+}
+
 /* At most 2*K reads. Start both matrices together, do any cached
- * routes immediately, and use the incoming up matrices without waiting
- * for down. Always drain the readers, even on a failed GPU submission. */
+ * routes immediately, then the ones read ahead, and use the incoming up
+ * matrices without waiting for down. Always drain the readers, even on a
+ * failed GPU submission. */
 static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
                           const m5_ssd_miss_job *jobs, uint32_t n) {
     const uint32_t k = DS4_N_EXPERT_USED;
-    const uint64_t up = g->ssd_up_exp_bytes, dn = g->ssd_dn_exp_bytes;
-    uint8_t *u = ds4_gpu_tensor_contents(g->ssd_up_pool);
-    uint8_t *d = ds4_gpu_tensor_contents(g->ssd_dn_pool);
-    if (!u || !d) return false;
     m5_ssd_read reads[2][DS4_MAX_EXPERT_USED];
-    uint32_t missing = 0;
+    uint32_t missing = 0, early = 0;
     for (uint32_t j = 0; j < n; j++) {
         missing |= 1u << jobs[j].route;
-        for (uint32_t down = 0; down < 2; down++) {
-            m5_ssd_read *r = &reads[down][j];
-            r->g = g;
-            r->bytes = down ? dn : up;
-            const uint64_t base = down ? l->ffn_down_exps->abs_offset : l->ffn_up_exps->abs_offset;
-            r->offset = base + jobs[j].expert * r->bytes;
-            r->dst = (down ? d : u) + jobs[j].victim * r->bytes;
-            r->running = pthread_create(&r->thread, NULL, m5_ssd_decode_read, r) == 0;
-            if (!r->running) m5_ssd_decode_read(r);
-        }
+        for (uint32_t down = 0; down < 2; down++)
+            m5_ssd_read_start(g, &reads[down][j], l, down, jobs[j].expert, jobs[j].victim);
     }
+    for (uint32_t i = 0; i < M5_SSD_EARLY; i++)
+        if (g->ssd_early[i].slot >= 0 && g->ssd_early[i].route >= 0) early |= 1u << g->ssd_early[i].route;
 
     bool ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, g->ssd_slots_host, k * sizeof(int32_t));
-    const uint32_t cached = ((1u << k) - 1) ^ missing;
+    const uint32_t cached = ((1u << k) - 1) ^ missing ^ early;
     if (ok && cached) ok = m5_ssd_up_ready(g, l, cached);
+    for (uint32_t i = 0; i < M5_SSD_EARLY && early; i++) {
+        m5_ssd_early *a = &g->ssd_early[i];
+        if (a->slot >= 0 && a->route >= 0) ok = m5_ssd_read_end(&a->read[0]) && ok;
+    }
+    if (ok && early) ok = m5_ssd_up_ready(g, l, early);
     for (uint32_t down = 0; down < 2; down++) {
-        for (uint32_t j = 0; j < n; j++) {
-            m5_ssd_read *r = &reads[down][j];
-            if (r->running) pthread_join(r->thread, NULL);
-            ok = ok && r->ok;
-        }
-        if (ok && !down) ok = m5_ssd_up_ready(g, l, missing);
+        for (uint32_t j = 0; j < n; j++) ok = m5_ssd_read_end(&reads[down][j]) && ok;
+        if (ok && !down && missing) ok = m5_ssd_up_ready(g, l, missing);
     }
     return ok;
 }
@@ -29814,6 +29951,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     uint32_t *counts = first ? pair_counts : scratch;
     memset(counts, 0, NE * sizeof(*counts));
     g->ssd_max_rows = 1;
+    const uint64_t useful = g->ssd_useful;
+    if (T <= 2u) for (uint32_t i = 0; i < total; i++) m5_ssd_early_claim(g, il, (uint32_t)top_idx[i], i);
+    const bool early = g->ssd_useful != useful;
     for (uint32_t i = 0; i < total; i++) {
         const uint32_t e = (uint32_t)top_idx[i];
         if (e < exp_first || e >= exp_end) continue;
@@ -29881,7 +30021,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     /* A pair fits all experts of this layer. Apply its retention budget once,
      * after both chunks, without changing the per-chunk execution grid. */
     if (ok && T >= 64 && !first) m5_ssd_retain_hot(g, layer_map, counts, pair_counts, NE);
-    if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
+    if (ok && (n_miss || early) && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
         ok = m5_ssd_decode(g, l, misses, n_miss);
         *up_done = ok;
     } else if (ok && n_miss > 0) {
@@ -29915,6 +30055,8 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             ok = (any_err == 0);
         }
     }
+
+    if (early) ok = m5_ssd_early_end(g, true) && ok;
 
     /* A failed or partial read must never become a hit after a retry.
      * Dropping the lookup is enough. An orphaned slot is reclaimed by LRU. */
@@ -30178,6 +30320,14 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             g->ssd_lru_next[s] = -1;
         }
         for (size_t i = 0; i < n_ssd_layers * NE; i++) g->ssd_layer_slot[i] = -1;
+        g->ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g->ssd_early));
+        for (uint32_t i = 0; i < M5_SSD_EARLY; i++) g->ssd_early[i].slot = -1;
+        if (T >= 4 && g->ssd_n_slots >= 2 * NE && g->tp_world <= 1) {
+            uint64_t r_off = 2 * WR * E * sizeof(float), l_off = 2 * NE * sizeof(float);
+            g->ssd_guess_R = m5_take_f32(g->R, &r_off, 2 * WR * E);
+            g->ssd_guess_logits = m5_take_f32(g->router_logits, &l_off, 2 * NE);
+            ok = ok && g->ssd_guess_R && g->ssd_guess_logits;
+        }
         ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu;
         if (ok) {
             fprintf(stderr, "ds4: Mistral 5 SSD expert cache: %u slots (%.2f GiB GPU pool, %s)\n",
@@ -30431,6 +30581,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     ds4_gpu_tensor *last_R = g->R;
     const uint32_t chunks = paired ? 2u : 1u;
     uint32_t pair_counts[DS4_MAX_EXPERT];
+    const bool early = g->ssd_guess_R && n_tokens <= 2 && g->tp_world <= 1;
+    uint32_t guessed = UINT32_MAX; /* layer whose guess is on its way */
     for (uint32_t pass = 0; pass < chunks * g_ds4_m5.n_blocks && ok; pass++) {
         const uint32_t il = pass / chunks;
         const bool first = paired && pass % 2u == 0;
@@ -30442,7 +30594,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         }
         const ds4_layer_weights *l = &w->layer[il];
         uint32_t next = il + 1;
-        if (ahead) while (next < g_ds4_m5.n_blocks && !ds4_m5_is_moe(next)) next++;
+        if (ahead || early) while (next < g_ds4_m5.n_blocks && !ds4_m5_is_moe(next)) next++;
         const bool predict = !first && ahead && next < g_ds4_m5.n_blocks;
         const bool is_moe = ds4_m5_is_moe(il);
         bool router_pending = false;
@@ -30495,7 +30647,13 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
              * the shared expert's scratch, so it keeps the synchronous wait. */
             if (g->ssd_streaming && ok && g->ssd_direct_ptr && !ds4_m5_is_dense_ffn(il) &&
                 !predict && !(calib && *calib)) {
-                ok = router_pending = ds4_gpu_flush_commands_mark() != 0;
+                ok = router_pending = ds4_gpu_flush_commands_mark(DS4_GPU_MARK_ROUTER) != 0;
+                /* The GPU has the last layer's experts and this router to run:
+                 * time to read what this layer will probably miss. */
+                if (ok && guessed == il) {
+                    ok = ds4_gpu_wait_mark(DS4_GPU_MARK_GUESS) != 0;
+                    if (ok) m5_ssd_early_start(g, m, l, il, T);
+                }
             } else if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
                 ok = ds4_gpu_end_commands() != 0;
@@ -30609,12 +30767,24 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && ds4_gpu_m5_sqrelu_tensor(g->ffn_h, T * FE, g_ds4_m5.sqrelu_clamp);
             ok = ok && m5_graph_dense_mm(g->u_sh, m, l->ffn_down_shexp, g->ffn_h, T);
             if (g->ssd_streaming) {
+                /* The next router on a copy of the residual that lacks only the
+                 * routed experts: about 80% of its choices are the real ones. */
+                if (early && next < g_ds4_m5.n_blocks) {
+                    const ds4_layer_weights *q = &w->layer[next];
+                    ok = ok && ds4_gpu_tensor_copy(g->ssd_guess_R, 0, g->R, 0, (uint64_t)T * WR * E * sizeof(float)) != 0;
+                    ok = ok && ds4_gpu_m5_wr_write_tensor(g->ssd_guess_R, g->u_sh, NULL, m->map, m->size,
+                            l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
+                    ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->ssd_guess_R, m->map, m->size,
+                            q->m5_moe_sc_read->abs_offset, q->m5_moe_sc_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
+                    ok = ok && m5_graph_dense_mm(g->ssd_guess_logits, m, q->ffn_gate_inp, g->normed, T);
+                    guessed = next;
+                }
                 /* Commit Mixer + Shared Expert command buffer asynchronously so the GPU
                  * executes them concurrently with CPU parallel NVMe expert pread! */
-                ok = ok && ds4_gpu_flush_commands() != 0;
+                ok = ok && ds4_gpu_flush_commands_mark(DS4_GPU_MARK_GUESS) != 0;
                 if (ok && router_pending) {
                     const double tw0 = m5_now_ms();
-                    ok = ds4_gpu_wait_mark() != 0;
+                    ok = ds4_gpu_wait_mark(DS4_GPU_MARK_ROUTER) != 0;
                     g->ssd_wait_ms += (m5_now_ms() - tw0);
                     const void *src = ok ? ds4_gpu_tensor_contents(g->top_idx) : NULL;
                     if (!src) ok = false;
@@ -30698,6 +30868,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     g->pos = start;
     m5_ssd_ahead_finish(g, ahead, 0); /* Also drain on a failed GPU command. */
     free(ahead);
+    if (early) m5_ssd_early_end(g, false);
     if (ok && want_head) {
         const uint32_t head_rows = all_logits ? T : 1u;
         if (all_logits) {

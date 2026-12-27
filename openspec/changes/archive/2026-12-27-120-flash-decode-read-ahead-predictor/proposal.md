@@ -103,6 +103,29 @@ not show it: it needs the server, with several requests in a row.
 - `118` shortens the same reads. The two gains do not add up in full.
 - `110`: with this change too, plain is faster than `--mtp` on short answers.
 
+## Result (landed 2026-12-27)
+
+Measured on the landed build against `main` at `db833ca`, server with the options
+of the service (`--ctx 131072 --mtp --mtp-exact-sampling`, 6,400 experts), greedy,
+A B B A. Every text is identical.
+
+| | `main` | This change | |
+|---|---:|---:|---:|
+| 8 answers of 24 tokens, each after a new prompt | 12.39, 12.86 | 14.49, 14.54 | **+15%** |
+| 256 tokens, code | 15.34, 15.15 | 16.28, 16.89 | **+9%** |
+| 256 tokens, English prose | 16.04, 15.79 | 16.75, 17.10 | **+6%** |
+| 256 tokens, Italian prose | 16.59, 16.63 | 18.37, 18.48 | **+11%** |
+
+- Gaps over 250 ms between tokens: 0 with this change, 2 to 3 on `main`.
+- **Reads grow by about 16%**, 3.7 to 4.3 more experts a token on some 24 to 26: over the
+  15% set below. Kept, by the owner's choice: speed is the goal.
+- Threshold and limit, on the server with new prompts: 0.15 gives 14.7, 0.25
+  gives 14.6 to 14.8, 0.35 gives 12.9 to 13.7; 12 reads a row give 13.8. On two
+  other texts from the CLI all are within 1%, except 12 reads, slower. Kept: 0.25 and 8.
+- Simpler than the prototype at the same speed: 16 reads at most instead of 48,
+  one place where they start, and no new GPU buffer: the guess uses rows of the
+  residual and of the router scores that one or two tokens leave free.
+
 ## Capabilities
 
 None. Which experts are in RAM changes, not the output.

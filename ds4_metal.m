@@ -377,7 +377,7 @@ static id<MTLBlitCommandEncoder> ds4_gpu_blit_encoder(id<MTLCommandBuffer> cb, c
 
 static void ds4_gpu_parallel_ffn_reset_state(BOOL close_encoder);
 static NSMutableArray<id<MTLCommandBuffer>> *g_pending_cbs;
-static id<MTLCommandBuffer> g_mark_cb;
+static id<MTLCommandBuffer> g_mark_cb[DS4_GPU_MARKS];
 static id<MTLSharedEvent> g_selected_readback_event;
 static uint64_t g_selected_readback_event_value;
 static id<MTLComputePipelineState> g_set_rows_f32_i32_pipeline;
@@ -1719,7 +1719,7 @@ static int ds4_gpu_wait_pending_command_buffers(const char *label) {
         if (!ds4_gpu_wait_command_buffer(pending, label)) ok = 0;
     }
     [g_pending_cbs removeAllObjects];
-    g_mark_cb = nil;
+    for (int i = 0; i < DS4_GPU_MARKS; i++) g_mark_cb[i] = nil;
     ds4_gpu_stream_expert_cache_note_pending_completed();
     if (!ok) ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
     return ok;
@@ -6934,7 +6934,7 @@ int ds4_gpu_init(void) {
             !g_transient_buffers || !g_pending_cbs) {
             fprintf(stderr, "ds4: Metal bookkeeping allocation failed\n");
             g_pending_cbs = nil;
-            g_mark_cb = nil;
+            for (int i = 0; i < DS4_GPU_MARKS; i++) g_mark_cb[i] = nil;
             g_transient_buffers = nil;
             g_dsv4_completion_cache = nil;
             g_pipeline_cache = nil;
@@ -9637,18 +9637,18 @@ int ds4_gpu_flush_commands(void) {
 
 /* Commit the current batch like ds4_gpu_flush_commands() and remember it, so
  * the caller can keep queueing GPU work and later wait for just this batch. */
-int ds4_gpu_flush_commands_mark(void) {
+int ds4_gpu_flush_commands_mark(int mark) {
     if (!ds4_gpu_flush_commands()) return 0;
-    g_mark_cb = [g_pending_cbs lastObject];
-    return g_mark_cb != nil;
+    g_mark_cb[mark] = [g_pending_cbs lastObject];
+    return g_mark_cb[mark] != nil;
 }
 
 /* Wait for every pending batch up to and including the mark, so all GPU work
  * queued before it (e.g. the previous layer's expert kernels reading the slot
  * pools) is finished. Later batches keep running. */
-int ds4_gpu_wait_mark(void) {
-    id<MTLCommandBuffer> mark = g_mark_cb;
-    g_mark_cb = nil;
+int ds4_gpu_wait_mark(int which) {
+    id<MTLCommandBuffer> mark = g_mark_cb[which];
+    g_mark_cb[which] = nil;
     if (!mark) return 0;
     int ok = 1;
     for (id<MTLCommandBuffer> cb in g_pending_cbs) {
@@ -12136,7 +12136,7 @@ void ds4_gpu_cleanup(void) {
         g_model_buffer_cache = nil;
         g_transient_buffers = nil;
         g_pending_cbs = nil;
-            g_mark_cb = nil;
+            for (int i = 0; i < DS4_GPU_MARKS; i++) g_mark_cb[i] = nil;
         g_library = nil;
         g_queue = nil;
         g_device = nil;

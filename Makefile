@@ -367,12 +367,13 @@ test-frontends: ds4_test
 	./ds4_test --server
 
 test: ds4_test  $(BIN)-eval q4k-dot-test mxfp4-dot-test test-session-state \
-	tests/test_layer_pack \
+	tests/test_layer_pack tests/test_session_state_gpu \
 	tests/test_image_decode tests/test_prompt_prefix $(SAMPLING_TEST) $(BIN) $(BIN)-server $(BIN)-bench
 	./$(BIN)-eval --validate-cases
 	./$(BIN)-eval --self-test-extractors
 	./ds4_test --server
 	./tests/test_layer_pack
+	./tests/test_session_state_gpu
 	./tests/test_prompt_prefix
 	./tests/test_sampling
 	./tests/test_image_decode
