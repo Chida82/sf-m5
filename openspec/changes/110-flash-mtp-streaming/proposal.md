@@ -3,6 +3,34 @@
 After `108-flash-expert-cache-budget`: more experts in RAM change what a cycle
 costs.
 
+## Step 1, built on 2026-12-27
+
+Greedy, mirrored order, tokens/s, same texts; same full logits after each of 120
+`--mtp` cycles, Flash with 800 and 3,000 experts and Nano:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| Reads used as they arrive: Flash `--mtp`, code | 18.57 | 19.50 | +5% |
+| English prose | 19.11 | 19.87 | +4% |
+| Italian prose | 16.57 | 16.98 | +2% |
+| Joined projections (#1491): Flash, code | 16.62 | 16.70 | +0.5% |
+| Flash `--mtp`, code | 19.49 | 19.63 | +0.7% |
+| Nano, code | 78.50 | 80.25 | +2.2% |
+| Nano `--mtp`, code | 102.58 | 107.02 | +4.3% |
+| Nano `--mtp`, 12,000 tokens of context | 95.00 | 98.51 | +3.7% |
+
+Step 2 is dropped: it would change the last bits, and `--mtp` gains without it.
+
+Step 0 repeated on the final build, `118` included (service options, 400 tokens,
+mean of three seeds): the service keeps `--mtp`.
+
+| | Plain | `--mtp` | |
+|---|---:|---:|---:|
+| Code | 17.38 | 20.90 | +20% |
+| English prose | 18.35 | 21.27 | +16% |
+| Italian prose | 17.64 | 20.13 | +14% |
+| After a prompt of 7,000 tokens | 14.87 | 17.54 | +18% |
+
 ## Step 0, measured on 2026-12-27
 
 After `108`, `112` and `120`, on the server with the options of `m5-flash` and

@@ -1,5 +1,35 @@
 # Proposal
 
+## Result (2026-12-27, built)
+
+Steps 2 and 3 were built together, with the file as the only switch: without it
+the cache works as before. Step 1 comes with them. Flash, 70 GB of experts,
+greedy, off / on / on / off, same texts:
+
+| | Off | On | |
+|---|---:|---:|---:|
+| Experts in RAM | 6,425 | 6,881 | +7% |
+| Code, `--mtp`, 700 tokens | 18.66 | 20.56 | +10% |
+| Italian, `--mtp`, 700 tokens | 19.34 | 21.09 | +9% |
+| Code, 400 tokens | 16.90 | 18.11 | +7% |
+| Follow-up turn of 256 tokens | 78 | 91 | +17% |
+| of 512 | 109 | 124 | +13% |
+| of 1,024 | 186 | 211 | +14% |
+| of 2,048 | 287 | 321 | +12% |
+| Prompt of 10,000 tokens, seconds | 34.8 | 33.0 | -5% |
+
+Full logits are identical after 3,001 tokens read in one go or stopped at 64, 65,
+321, 833 and 1,857; after 10,000; after each turn above; and after each `--mtp`
+cycle with caches of 1,900, 2,100 and 3,000 experts.
+
+Before building, the gain of a larger cache was measured instead of simulated:
+6,930 plain experts gave +6% over 6,425, twice the estimate below.
+
+Different from the plan: pages of 1,024 rows, not 512, because 1,024 rows are a
+whole number of 16 KiB blocks; the file is written by the engine
+(`--write-live-experts`), which already knows the GGUF, not by a separate tool;
+it is 11.5 GB because the MTP layer is counted too.
+
 ## Why
 
 An expert has two matrices, `up` and then `down`. In Flash, 16.8% of the columns

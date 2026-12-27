@@ -45,6 +45,27 @@ by every token, and paging them back in delays generation after a prompt.
 An oversized expert cache can displace those weights and slow decoding.
 More cache helps only while the rest of the working set still fits.
 
+## Live-expert file for Flash
+
+In Flash, one expert in four has at least a quarter of its `up` rows multiplied
+by zero later on. This copies the other rows of those experts to a file, once:
+
+```sh
+./sf-m5 -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf --write-live-experts
+```
+
+It takes about a minute and 11.5 GB in `~/.sf/m5/models`, and compares every row
+with the GGUF. From then on `--ssd-streaming` uses it by itself: the startup
+report says `live rows only`. The useless rows are neither read, nor kept, nor
+computed, so the same 70 GB hold 6,881 experts instead of 6,425. Answers are 7 to
+10% faster, and the output is the same bit for bit.
+
+The file belongs to the weights it was made from: another GGUF ignores it and
+needs its own. A truncated file, or one with a damaged index, is ignored with a
+message; rows damaged later on the disk are not detected, as in a GGUF. Deleting
+it is always safe. `DS4_M5_LIVE=0` ignores it for one run. Below 2,048 experts of
+cache it is not used. Nano has too few of these rows.
+
 ## Pauses between answers
 
 The model's GPU memory stays locked in RAM for 120 seconds after the last work,
@@ -68,6 +89,8 @@ GPU memory is wired: macOS cannot move it to the SSD. Going over
 it can freeze and restart the machine. So a streamed model does not start when
 its plan, what is already wired on the Mac and a margin of 6 GiB exceed the
 limit. The message lists each part and the largest cache that fits.
+A model that has just stopped holds its memory for about a second more: the check
+waits for it, for 10 seconds at most.
 
 Sizes used by the `m5-flash` service on a 128 GB Mac: `70GB` of experts with
 `--ctx 131072`. With `--ctx 262144` use `65GB`. The KV cache in RAM
