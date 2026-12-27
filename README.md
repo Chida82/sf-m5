@@ -123,6 +123,13 @@ Where it comes from (numbers in brackets are changes in
   shared kernels save.
 - **MTP** brings nothing on the short code prompt: 13.9 tokens/s with it, 14.0
   without. Other prompts were not compared here.
+- **Larger default cache** (`108`, after the table's commit). 11 GiB kept aside
+  for a prefill path that Mistral 5 does not use now hold experts: 70 GiB instead
+  of 59 at `--ctx 131072`. Answers of 700 tokens, one run each: code 14.5 -> 15.9
+  tokens/s, prose 15.4 -> 17.4, same texts.
+- **Follow-up turns** (`112`, after the table's commit). The GPU computes the
+  experts already in RAM while the others are read. Turns added to a warm chat,
+  mean of two runs: 256 tokens +4%, 512 +3%, 1,024 +11%, 2,048 +20%.
 - **Reading ahead** (`120`, after the table's commit). While the GPU runs a
   layer, the experts the next one will probably choose are already being read.
   On the server with the options of `sfctl` (6400 experts, `--mtp`, 128K
@@ -260,8 +267,8 @@ a locally built file instead of downloading one (`com-steering/README.md`).
 
 Flash does not fit in 128 GB of RAM: `--ssd-streaming` keeps the dense
 weights resident and reads routed experts from the SSD into a GPU cache
-(about 63 GiB of slots by default on a 128 GB Mac; `--ssd-streaming-cache-experts`
-changes it). `docs/SSD_STREAMING.md` and `docs/MISTRAL5.md` explain the
+(about 70 GiB by default on a 128 GB Mac with `--ctx 131072`;
+`--ssd-streaming-cache-experts` changes it). `docs/SSD_STREAMING.md` and `docs/MISTRAL5.md` explain the
 mechanism.
 
 ## Vision

@@ -32,13 +32,13 @@ To leave more room for context or other sessions:
 ./sf-m5 --ssd-streaming --ssd-streaming-cache-experts 32GB
 ```
 
-A byte budget is a target, not a guaranteed allocation. DwarfStar reserves
-routed-prefill headroom and fits the cache to the remaining model, graph,
-context, and backend budget. The effective value may be smaller than requested.
-Non-routed weights and KV state are additional to that expert-cache budget.
+A byte budget is a target, not a guaranteed allocation: it is fitted to the
+remaining model, graph, context, and backend budget, so the effective value may
+be smaller than requested. All of it goes to experts. Non-routed weights and KV
+state are additional.
 
 A plain number, such as `--ssd-streaming-cache-experts 4000`, requests dynamic
-expert slots rather than a byte budget. It is also subject to memory limits.
+expert slots rather than a byte budget, and is not reduced.
 
 Metal keeps the non-routed weights resident when it can; they are needed
 by every token, and paging them back in delays generation after a prompt.
@@ -61,6 +61,15 @@ applications while the server is idle. Requires macOS 15.
 
 ## Memory limits
 
-More context and more server sessions consume more memory. Disabling the
-memory guard is not a remedy for insufficient RAM.
+More context and more server sessions consume more memory.
+
+GPU memory is wired: macOS cannot move it to the SSD. Going over
+`vm.global_user_wire_limit` (108.8 GiB on a 128 GB Mac) does not give an error:
+it can freeze and restart the machine. So a streamed model does not start when
+its plan, what is already wired on the Mac and a margin of 6 GiB exceed the
+limit. The message lists each part and the largest cache that fits.
+
+Sizes used by the `m5-flash` service on a 128 GB Mac: `70GB` of experts with
+`--ctx 131072`. With `--ctx 262144` use `65GB`. The KV cache in RAM
+(`--kv-ram-space`) is ordinary memory and does not count.
 

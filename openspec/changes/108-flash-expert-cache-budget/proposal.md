@@ -1,5 +1,21 @@
 # Proposal
 
+## Result (2026-12-27, built)
+
+| 700 greedy tokens, automatic plan, `--ctx 131072` | Before, 5,423 experts | Built, 6,447 |
+|---|---:|---:|
+| Code | 14.5 t/s | 15.9 (+9%) |
+| Italian prose | 15.4 t/s | 17.4 (+13%) |
+
+One run each, same texts. The service already passed 6,400 experts, so its speed
+does not change; it gains the check on memory.
+
+With the service's options, 125,014 tokens of context, the KV cache in RAM full
+and one image, the whole Mac peaked at 101.1 GiB wired, out of 108.8.
+
+A plan that does not fit is refused before anything is locked, and the message
+gives each part and the largest cache that fits.
+
 ## Why
 
 On a 128 GB Mac, Flash keeps about 30% of its experts in RAM and reads the rest

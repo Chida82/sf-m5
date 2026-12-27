@@ -109,7 +109,8 @@ Most checkpoints are never read again, and writing them wears the SSD. With
 reach the disk only when they are reused, when they are 20000 tokens or longer
 and have to leave RAM, or when they are too large for it. The live conversation
 is still saved at shutdown; other short checkpoints not reused by then are
-lost. The space is taken as it fills, from the same memory the GPU uses.
+lost. The space is taken as it fills. It is ordinary memory, not GPU memory, but
+both come from the same RAM.
 
 While it reads a long prompt the server also saves a checkpoint every 10,240
 tokens (`--kv-cache-continued-interval-tokens`, rounded up to the alignment), so

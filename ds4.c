@@ -39,6 +39,7 @@
 #include <dispatch/dispatch.h>
 #include <libproc.h>
 #include <sys/resource.h>
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <stdarg.h>
 #include <time.h>
@@ -3888,7 +3889,9 @@ static bool ds4_streaming_routed_expert_bytes(
     return true;
 }
 
-enum { DS4_STREAMING_PREFILL_HEADROOM_LAYERS = 2 };
+/* Mistral 5 reads a prompt's experts into the slots of its cache, so a reserve
+ * for whole layers would stay empty (upstream: 2). */
+enum { DS4_STREAMING_PREFILL_HEADROOM_LAYERS = 0 };
 
 static bool ds4_streaming_cacheable_expert_count(
         const ds4_weights *weights,
@@ -24279,6 +24282,34 @@ static uint64_t g_tp_shard_model_bytes;
 
 /* A user-raised iogpu.wired_limit_mb is an explicit GPU budget grant;
  * prefer it over the fraction/reserve heuristics. */
+/* Wiring more than vm.global_user_wire_limit does not fail: it froze and
+ * restarted a Mac. Refuse the plan before locking anything if, on top of what
+ * the whole machine has wired now, it comes within 6 GiB of the limit. */
+static bool ds4_streaming_plan_fits(ds4_engine *e, int ctx_size) {
+    uint64_t limit = 0, weights = 0;
+    size_t len = sizeof(limit);
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    const char *test = getenv("DS4_METAL_TEST_WIRE_LIMIT_GIB");
+    if (test) limit = strtoull(test, NULL, 10) << 30;
+    else if (sysctlbyname("vm.global_user_wire_limit", &limit, &len, NULL, 0) != 0) return true;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS ||
+        !weights_streaming_non_routed_bytes(&e->weights, &weights)) return true;
+    const uint64_t wired = (uint64_t)vm.wire_count * vm_kernel_page_size, margin = 6ull << 30;
+    const uint64_t cache = ds4_engine_dynamic_expert_cache_bytes(e);
+    const uint64_t context = ds4_context_memory_estimate_with_prefill_mode(
+            e->backend, ctx_size, e->prefill_chunk, true).total_bytes;
+    const uint64_t need = ds4_add_sat_u64(ds4_add_sat_u64(cache, weights + context), wired + margin);
+    if (need <= limit) return true;
+    fprintf(stderr, "ds4: not enough memory: %.2f GiB of experts + %.2f of other weights + %.2f of context"
+            " + %.2f already wired on this Mac + %.0f of margin = %.2f GiB, over the %.2f GiB limit for wired"
+            " memory. Lower --ssd-streaming-cache-experts (at most %.0fGB now) or --ctx, or close what holds"
+            " the memory\n", ds4_bytes_to_gib(cache), ds4_bytes_to_gib(weights), ds4_bytes_to_gib(context),
+            ds4_bytes_to_gib(wired), ds4_bytes_to_gib(margin), ds4_bytes_to_gib(need), ds4_bytes_to_gib(limit),
+            need - limit < cache ? floor(ds4_bytes_to_gib(cache - (need - limit))) : 0.0);
+    return false;
+}
+
 static uint64_t glm_graph_wired_limit_bytes(void) {
     int64_t mb = 0;
     size_t len = sizeof(mb);
@@ -32892,6 +32923,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
                          weights_have_output_head(&e->weights)),
                     opt->context_size,
                     "after GLM streaming cache budget")) {
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (e->ssd_streaming && !load_slice && !tp_shard &&
+            !ds4_streaming_plan_fits(e, opt->context_size)) {
             ds4_engine_close(e);
             *out = NULL;
             return 1;

@@ -1,5 +1,24 @@
 # Proposal
 
+## Result (2026-12-27, built)
+
+Turns of 256, 512, 1,024 and 2,048 tokens added in rotation to a chat that starts
+at 3,000 tokens. 6,400 experts, two rounds of warm-up not counted, A B B A,
+prefill tokens/s:
+
+| | 256 | 512 | 1,024 | 2,048 |
+|---|---:|---:|---:|---:|
+| Before | 69, 68 | 101, 98 | 155, 135 | 238, 227 |
+| Built | 71, 71 | 104, 101 | 167, 156 | 278, 278 |
+| Mean | +4% | +3% | +11% | +20% |
+
+Full logits of all twenty turns are identical. **The gain at 512 misses the +10%
+asked by task 3.1** (the prototype gave +13%). The change was kept because no
+size loses.
+
+Reading ahead from every row of the chunk (task 3.2) was tried and dropped: 93
+and 84 tokens/s at 512 against 97, 161 and 147 at 1,024 against 158.
+
 ## Why
 
 In a follow-up turn of a chat, Flash reads the new tokens at 110 to 270 tokens/s,
