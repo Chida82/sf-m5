@@ -456,6 +456,7 @@ static void test_m5_ram_first(void) {
     g.ssd_top_idx_host = ds4_gpu_tensor_contents(g.top_idx);
     g.ssd_slots_host = xmalloc(T * K * sizeof(int32_t));
     g.ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g.ssd_early));
+    for (uint32_t i = 0; i < M5_SSD_EARLY; i++) g.ssd_early[i].slot = -1;
     for (int i = 0; i < SLOTS; i++) g.ssd_slot_key[i] = -1;
     for (int i = 0; i < NE; i++) g.ssd_layer_slot[i] = -1;
     for (int i = 0; i < T * K; i++) g.ssd_top_idx_host[i] = (i / K * 3 + i % K * (1 + i / K % 5)) % NE;
@@ -490,6 +491,33 @@ static void test_m5_ram_first(void) {
     for (int i = 0; i < T * K * D; i++) zero &= ((float *)want)[i] == 0;
     assert(!zero);
 
+    /* Two rows that need the same missing experts, 1 and 3: with the up products
+     * started one matrix at a time, the results are those of one pass, also after
+     * a read that fails. */
+    const int32_t two[2 * K] = {1, 0, 2, 3, 3, 1, 4, 5};
+    memcpy(g.ssd_top_idx_host, two, sizeof(two));
+    for (int run = 0; run < 4; run++) {
+        for (int e = 1; run < 3 && e <= 3; e += 2) g.ssd_layer_slot[e] = g.ssd_slot_key[g.ssd_layer_slot[e]] = -1;
+        for (int i = 0; i < SLOTS; i++) if (g.ssd_slot_key[i] < 0) memset(pool + i * BYTES, 0xff, BYTES);
+        bool up_done = false;
+        const uint64_t misses = g.ssd_misses;
+        assert(ds4_gpu_begin_commands());
+        up.abs_offset = run == 2 ? 1u << 30 : 0;
+        const bool ok = m5_ssd_prepare_layer_from_host(&g, &l, 0, 2, NULL, run ? &up_done : NULL, NULL, false, NULL);
+        assert(ok == (run != 2) && up_done == (run == 1 || run == 3) && g.ssd_misses - misses == 2);
+        if (!ok) {
+            assert(ds4_gpu_end_commands() && g.ssd_layer_slot[1] < 0 && g.ssd_layer_slot[3] < 0);
+            continue;
+        }
+        if (!up_done) assert(ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g.moe_h, g.latent, g.ssd_slots_gpu,
+                g.ssd_up_pool, up.type, 2, SLOTS, K, g.ssd_max_rows, D, D, g_ds4_m5.sqrelu_clamp));
+        assert(ds4_gpu_end_commands());
+        assert(m5_ssd_routes(&g, g.ssd_layer_slot[1], 2 * K) == (1u << 0 | 1u << 5));
+        assert(m5_ssd_routes(&g, g.ssd_layer_slot[3], 2 * K) == (1u << 3 | 1u << 4));
+        if (!run) memcpy(want, ds4_gpu_tensor_contents(g.moe_h), 2 * K * D * sizeof(float));
+        else assert(!memcmp(want, ds4_gpu_tensor_contents(g.moe_h), 2 * K * D * sizeof(float)));
+    }
+
     free(want);
     free(disk);
     fclose(f);
@@ -498,7 +526,7 @@ static void test_m5_ram_first(void) {
     ds4_gpu_cleanup();
     g_ds4_m5 = cfg;
     g_ds4_shape = saved;
-    puts("m5 experts in RAM first: ok");
+    puts("m5 experts in RAM first, two rows: ok");
 }
 #endif
 /* The image encoder's threaded product must give the bits of the reference. */

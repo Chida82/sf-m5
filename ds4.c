@@ -29768,17 +29768,21 @@ static void m5_ssd_ahead_finish(ds4_m5_gpu_graph *g, m5_ssd_ahead *a, uint32_t n
  * exactly the same weighted sum, in exactly the same order. */
 static bool m5_ssd_up_ready(ds4_m5_gpu_graph *g, const ds4_layer_weights *l, uint32_t mask) {
     const uint32_t fe = DS4_N_FF_EXP, ld = g_ds4_m5.expert_latent_dim;
+    const uint32_t k = DS4_N_EXPERT_USED;
     while (mask) {
-        const uint32_t first = __builtin_ctz(mask);
-        const uint32_t n = __builtin_ctz(~(mask >> first));
+        const uint32_t first = __builtin_ctz(mask), row = first / k;
+        uint32_t n = __builtin_ctz(~(mask >> first));
+        if (n > (row + 1) * k - first) n = (row + 1) * k - first; /* one row at a time */
         mask &= ~(((1u << n) - 1) << first);
         ds4_gpu_tensor *ids = ds4_gpu_tensor_view(g->ssd_slots_gpu, first * 4, n * 4);
         ds4_gpu_tensor *out = ds4_gpu_tensor_view(g->moe_h, first * fe * 4, n * fe * 4);
-        bool ok = ids && out && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(out, g->latent,
+        ds4_gpu_tensor *x = ds4_gpu_tensor_view(g->latent, row * ld * 4, ld * 4);
+        bool ok = ids && out && x && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(out, x,
                 ids, g->ssd_up_pool, l->ffn_up_exps->type,
                 1, g->ssd_n_slots, n, 1, ld, fe, g_ds4_m5.sqrelu_clamp);
         ds4_gpu_tensor_free(ids);
         ds4_gpu_tensor_free(out);
+        ds4_gpu_tensor_free(x);
         if (!ok) return false;
     }
     return ds4_gpu_flush_commands() != 0;
@@ -29936,22 +29940,31 @@ static void m5_ssd_early_start(ds4_m5_gpu_graph *g, const ds4_model *m, const ds
     }
 }
 
-/* At most 2*K reads. Start both matrices together, do any cached
- * routes immediately, then the ones read ahead, and use the incoming up
- * matrices without waiting for down. Always drain the readers, even on a
- * failed GPU submission. */
+/* The routes, of one or two rows, that use a slot. */
+static uint32_t m5_ssd_routes(const ds4_m5_gpu_graph *g, int32_t slot, uint32_t k) {
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < k; i++) mask |= (uint32_t)(g->ssd_slots_host[i] == slot) << i;
+    return mask;
+}
+
+/* At most 2*K reads for each of one or two rows. Start both matrices together,
+ * do any cached routes immediately, then the ones read ahead, and use the
+ * incoming up matrices without waiting for down. An expert being read is
+ * missing in both rows, although the second finds it in the cache. Always drain
+ * the readers, even on a failed GPU submission. */
 static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
-                          const m5_ssd_miss_job *jobs, uint32_t n) {
-    const uint32_t k = DS4_N_EXPERT_USED;
-    m5_ssd_read reads[2][DS4_MAX_EXPERT_USED];
+                          const m5_ssd_miss_job *jobs, uint32_t n, uint32_t rows) {
+    const uint32_t k = rows * DS4_N_EXPERT_USED;
+    m5_ssd_read reads[2][2 * DS4_MAX_EXPERT_USED];
     uint32_t missing = 0, early = 0;
     for (uint32_t j = 0; j < n; j++) {
-        missing |= 1u << jobs[j].route;
+        missing |= m5_ssd_routes(g, jobs[j].victim, k);
         for (uint32_t down = 0; down < 2; down++)
             m5_ssd_read_start(g, &reads[down][j], l, down, jobs[j].expert, jobs[j].victim);
     }
     for (uint32_t i = 0; i < M5_SSD_EARLY; i++)
-        if (g->ssd_early[i].slot >= 0 && g->ssd_early[i].route >= 0) early |= 1u << g->ssd_early[i].route;
+        if (g->ssd_early[i].slot >= 0 && g->ssd_early[i].route >= 0)
+            early |= m5_ssd_routes(g, g->ssd_early[i].slot, k);
 
     bool ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, g->ssd_slots_host, k * sizeof(int32_t));
     const uint32_t cached = ((1u << k) - 1) ^ missing ^ early;
@@ -30110,8 +30123,8 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
      * after both chunks, without changing the per-chunk execution grid. */
     if (ok && T >= 64 && !first) m5_ssd_retain_hot(g, layer_map, counts, pair_counts, NE);
     if (ok && split && n_miss) ok = m5_ssd_ram_first(g, l, counts, misses, n_miss, T, split);
-    if (ok && (n_miss || early) && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
-        ok = m5_ssd_decode(g, l, misses, n_miss);
+    if (ok && (n_miss || early) && T <= 2 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
+        ok = m5_ssd_decode(g, l, misses, n_miss, T);
         *up_done = ok;
     } else if (ok && n_miss > 0) {
         const uint64_t up_base = l->ffn_up_exps->abs_offset;
@@ -31146,39 +31159,27 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                           m->map, m->size, w->m5_mtp_exp_probs_b->abs_offset, 1, NE, K,
                           g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
             ok = ok && m5_graph_dense_mm(g->latent, m, w->m5_mtp_moe_down_proj, r_in, 1);
-            if (g->ssd_streaming && ok) {
-                const double tw0 = m5_now_ms();
-                ok = ds4_gpu_end_commands() != 0;
-                in_cmd = false;
-                g->ssd_wait_ms += (m5_now_ms() - tw0);
-                if (ok) {
-                    const size_t idx_bytes = (size_t)K * sizeof(int32_t);
-                    if (g->ssd_direct_ptr) {
-                        const void *src = ds4_gpu_tensor_contents(g->top_idx);
-                        if (!src) ok = false;
-                        else memcpy(g->ssd_top_idx_host, src, idx_bytes);
-                    } else {
-                        ok = ds4_gpu_tensor_read(g->top_idx, 0, g->ssd_top_idx_host, (uint64_t)idx_bytes) != 0;
-                    }
-                }
-                if (ok) {
-                    ok = ds4_gpu_begin_commands() != 0;
-                    in_cmd = ok;
-                }
-            }
+            if (g->ssd_streaming) ok = ok && ds4_gpu_flush_commands_mark(DS4_GPU_MARK_ROUTER) != 0;
             /* Shared expert runs while CPU prepares SSD slots for MTP MoE */
             ok = ok && m5_graph_dense_mm(g->ffn_h, m, w->m5_mtp_up_shexp, g->mtp_xn, 1);
             ok = ok && ds4_gpu_m5_sqrelu_tensor(g->ffn_h, FE, g_ds4_m5.sqrelu_clamp);
             ok = ok && m5_graph_dense_mm(g->u_sh, m, w->m5_mtp_down_shexp, g->ffn_h, 1);
             if (g->ssd_streaming) {
                 ok = ok && ds4_gpu_flush_commands() != 0;
+                const double tw0 = m5_now_ms();
+                ok = ok && ds4_gpu_wait_mark(DS4_GPU_MARK_ROUTER) != 0;
+                g->ssd_wait_ms += (m5_now_ms() - tw0);
+                const void *src = ok ? ds4_gpu_tensor_contents(g->top_idx) : NULL;
+                if (!src) ok = false;
+                else memcpy(g->ssd_top_idx_host, src, K * sizeof(int32_t));
+                bool up_done = false;
                 ds4_layer_weights mtp_l;
                 memset(&mtp_l, 0, sizeof(mtp_l));
                 mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
                 mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
                 ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1,
-                                                          NULL, NULL, NULL, false, NULL);
-                ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
+                                                          NULL, &up_done, NULL, false, NULL);
+                if (!up_done) ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                               g->ssd_slots_gpu, g->ssd_up_pool, w->m5_mtp_up_exps->type,
                               1, g->ssd_n_slots, K, g->ssd_max_rows, LD, FE, g_ds4_m5.sqrelu_clamp);
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
