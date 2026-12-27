@@ -2338,6 +2338,11 @@ int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t ff_exp, uint32_t latent_dim);
+/* 1 for success, 0 to use individual products, -1 for a launch or shape error. */
+int ds4_gpu_m5_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols);
 int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,

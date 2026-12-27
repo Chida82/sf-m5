@@ -416,6 +416,52 @@ static void test_m5_read_ahead(void) {
     puts("m5 decode read-ahead: ok");
 }
 
+/* The six inputs of a mixer in one launch give the bits of six. */
+static void test_m5_q8_projections(void) {
+    enum { COLS = 256, STRIDE = COLS / 32 * 34, BYTES = 65536 };
+    assert(ds4_gpu_init());
+    uint8_t *model = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(model != MAP_FAILED);
+    const uint32_t rows[] = {32, 16, 8, 4, 12, 16};
+    uint64_t offsets[6], end = 0;
+    ds4_gpu_tensor *out[6], *ref = m5_alloc_f32(64), *x = m5_alloc_f32(2 * COLS);
+    assert(ref && x);
+    for (int i = 0; i < 6; i++) {
+        offsets[i] = end;
+        end += rows[i] * STRIDE;
+        out[i] = m5_alloc_f32(2 * rows[i]);
+        assert(out[i]);
+    }
+    for (uint64_t j = 0; j < end; j += 34) {
+        model[j] = 0;
+        model[j+1] = 0x30;
+        for (int b = 2; b < 34; b++) model[j+b] = (uint8_t)(j * 13 + b);
+    }
+    assert(ds4_gpu_set_model_map(model, BYTES));
+    float *input = ds4_gpu_tensor_contents(x);
+    for (int i = 0; i < 2 * COLS; i++) input[i] = sinf((i + 1) * 0.013f);
+    for (unsigned n = 3; n <= 6; n += 3) for (unsigned t = 1; t <= 2; t++) {
+        int rc = ds4_gpu_m5_project_q8_tensor(out, x, model, BYTES, offsets, rows, n, t, COLS);
+        if (!ds4_gpu_device_is_m5_apple_silicon() || (t == 2 && getenv("DS4_METAL_MV_EXT_NSG") && !rc)) {
+            assert(!rc);
+            continue;
+        }
+        assert(rc == 1);
+        for (unsigned i = 0; i < n; i++) {
+            assert(ds4_gpu_qwen4_matmul_q8_0_tensor(ref, model, BYTES, offsets[i], COLS, rows[i], x, t));
+            assert(!memcmp(ds4_gpu_tensor_contents(out[i]), ds4_gpu_tensor_contents(ref), t * rows[i] * sizeof(float)));
+        }
+    }
+    offsets[1] += 32;
+    assert(!ds4_gpu_m5_project_q8_tensor(out, x, model, BYTES, offsets, rows, 6, 1, COLS));
+    for (int i = 0; i < 6; i++) ds4_gpu_tensor_free(out[i]);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_cleanup();
+    munmap(model, BYTES);
+    puts("m5 joined projections: ok");
+}
+
 /* A prompt chunk computes the experts in RAM while the others are read: the
  * result must be that of one group, also after a read that fails. */
 static void test_m5_ram_first(void) {
@@ -571,6 +617,7 @@ int main(void) {
     test_m5_greedy_scores();
     test_m5_read_ahead();
     test_m5_ram_first();
+    test_m5_q8_projections();
 #endif
     test_payload_tokens();
     puts("session state tests: ok");

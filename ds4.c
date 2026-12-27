@@ -29453,6 +29453,17 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
     ds4_gpu_tensor *out[] = {g->q_buf, g->k_buf, g->v_buf, g->dec_buf, g->beta_buf, g->gate_buf};
     const ds4_tensor *w[] = {gdp ? l->m5_gdp_q : l->attn_q, gdp ? l->m5_gdp_k : l->attn_k,
                              gdp ? l->m5_gdp_v : l->attn_v, l->m5_gdp_decay, l->m5_gdp_beta, l->m5_gdp_gate};
+    if (T <= 2) {
+        uint64_t offs[6];
+        uint32_t rows[6], q8 = 0;
+        for (; q8 < n && w[q8]->type == DS4_TENSOR_Q8_0 && w[q8]->dim[0] == w[0]->dim[0]; q8++) {
+            offs[q8] = w[q8]->abs_offset;
+            rows[q8] = w[q8]->dim[1];
+        }
+        const int rc = q8 < n ? 0 : ds4_gpu_m5_project_q8_tensor(out, g->normed, m->map, m->size,
+                                                                 offs, rows, n, T, w[0]->dim[0]);
+        if (rc) return rc > 0;
+    }
     for (uint32_t i = 0; i < n; i++) {
         /* Give two adjacent products one launch. Each output row still
          * uses its own weights and the standalone Q8 reduction. */
