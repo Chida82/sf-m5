@@ -12,8 +12,7 @@ Every run needs the GPU and the SSD free of other work.
 
 - [x] 2.1 Compare full logits with the switch on and off, Nano and Flash, plain and `--mtp`; verify they are byte-identical, otherwise close the change
       *After 3,001 tokens and 12 more decoded one at a time, Nano and Flash; Nano also with the MTP layer loaded. Two-row passes: the kernel test and the texts of 3.1 and 3.3.*
-- [ ] 2.2 Run `make test`, `make test-mistral5` and `./ds4_test --metal-kernels`; verify the output names the tests that ran
-      *`make test` passes. `make test-mistral5`: at the end of the round. `--metal-kernels`: not run.*
+- [x] 2.2 Run `make test`, `make test-mistral5` and `./ds4_test --metal-kernels`; verify the output names the tests that ran
 
 ## 3. Measure
 
@@ -26,5 +25,5 @@ Every run needs the GPU and the SSD free of other work.
 
 ## 4. Land
 
-- [ ] 4.1 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
-      *Once, at the end, for all the changes of this round.*
+- [x] 4.1 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
+      *Nano and Flash, 10 prompts each, plain and `--mtp`, on the final build of 2026-12-27: all identical.*

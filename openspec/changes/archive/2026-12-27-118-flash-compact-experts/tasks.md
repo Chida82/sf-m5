@@ -36,5 +36,5 @@ Every run needs the GPU and the SSD free of other work.
 ## 4. Land
 
 - [x] 4.1 Run `make test`, `make test-mistral5`, `make test-metal-ssd-experts` and `make test-metal-ssd-reuse`; verify the output names the tests that ran
-- [ ] 4.2 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
-      *Once, at the end.*
+- [x] 4.2 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
+      *Nano and Flash, 10 prompts each, plain and `--mtp`, on the final build of 2026-12-27: all identical.*

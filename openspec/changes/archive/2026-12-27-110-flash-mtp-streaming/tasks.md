@@ -34,4 +34,5 @@ Every run needs the GPU and the SSD free of other work.
 - [x] 4.1 Repeat 1.1 on the final build; keep `--mtp` for `m5-flash` if it is faster at the service's sampling, otherwise move it to the Nano variants; verify `tests/test_sfctl.sh` passes
       *400 tokens, three seeds, one greedy.*
 - [x] 4.2 Update the README Flash table and its MTP paragraph; verify the figures come from the landed build
-- [ ] 4.3 Run the parity oracle from the orchestrator, plain and `--mtp`; verify every prompt is identical to upstream
+- [x] 4.3 Run the parity oracle from the orchestrator, plain and `--mtp`; verify every prompt is identical to upstream
+      *Nano and Flash, 10 prompts each, plain and `--mtp`, on the final build of 2026-12-27: all identical.*

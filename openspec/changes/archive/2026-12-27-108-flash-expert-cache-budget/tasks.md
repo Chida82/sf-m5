@@ -32,5 +32,5 @@ the 108.8 GiB limit: going over it froze and restarted this Mac (`795` in
 - [x] 4.1 `m5-flash` passes `70GB` instead of `6400`; verify `tests/test_sfctl.sh` passes and the comments in `sfctl/sf-m5.conf` match
 - [x] 4.2 Correct the texts listed in `proposal.md` and the README Flash tables; verify the figures come from the landed build
       *The README table against ds4 was not measured again.*
-- [ ] 4.3 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
-      *Once, at the end, for all the changes of this round.*
+- [x] 4.3 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
+      *Nano and Flash, 10 prompts each, plain and `--mtp`, on the final build of 2026-12-27: all identical.*

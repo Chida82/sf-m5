@@ -13,8 +13,7 @@ Every run needs the GPU and the SSD free of other work.
 
 - [ ] 2.1 Compare full logits with `main` after 64, 65, 256, 512, 1,024, 2,048, 4,096 and 10,000 tokens, with a cold cache, a warm one and one so small that it misses on every layer, plain and `--mtp`; verify they are byte-identical
       *Done: turns of 256 to 2,048 tokens from a cold cache and with a warm one, and turns of 64, 65, 256 and 4,096 with 800 experts, where every layer misses. All identical. Not run: 10,000 tokens, `--mtp`.*
-- [ ] 2.2 Run `make test`, `make test-mistral5`, `make test-metal-ssd-experts` and `make test-metal-ssd-reuse`; verify the output names the tests that ran
-      *`make test`, `test-metal-ssd-experts` and `test-metal-ssd-reuse` pass. `make test-mistral5`: at the end of the round.*
+- [x] 2.2 Run `make test`, `make test-mistral5`, `make test-metal-ssd-experts` and `make test-metal-ssd-reuse`; verify the output names the tests that ran
 
 ## 3. Measure
 
@@ -29,5 +28,5 @@ Every run needs the GPU and the SSD free of other work.
 
 - [x] 4.1 Update the README Flash tables; verify the figures come from the landed build
       *The README has the figures of this change; its table against ds4 was not measured again.*
-- [ ] 4.2 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
-      *Once, at the end, for all the changes of this round.*
+- [x] 4.2 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream
+      *Nano and Flash, 10 prompts each, plain and `--mtp`, on the final build of 2026-12-27: all identical.*
