@@ -91,6 +91,38 @@ static int check_mapping_lifetime(void) {
     return ok;
 }
 
+/* --ssd-streaming-keep-locked: the set follows the tensors, is released when
+ * idle, comes back with the next command, and is dropped when it cannot fit. */
+static int check_keep_locked(void) {
+    const uint64_t mib = 1024 * 1024;
+    int ok = ds4_gpu_init();
+    ds4_gpu_set_ssd_streaming(true);
+    ds4_gpu_set_streaming_keep_locked(1);
+    ds4_gpu_tensor *a = ds4_gpu_tensor_alloc(8 * mib);
+    ok = ok && a && ds4_gpu_streaming_locked_bytes() == 0 &&
+         ds4_gpu_warm_command_queue(); /* also starts the thread that releases */
+    const uint64_t one = ds4_gpu_streaming_locked_bytes();
+    ds4_gpu_tensor *b = ds4_gpu_tensor_alloc(8 * mib);
+    const uint64_t two = ds4_gpu_streaming_locked_bytes();
+    ds4_gpu_tensor_free(b);
+    ok = ok && b && one >= 8 * mib && two >= one + 8 * mib &&
+         ds4_gpu_streaming_locked_bytes() == one;
+    usleep(3000000);
+    ok = ok && ds4_gpu_streaming_locked_bytes() == 0 &&
+         ds4_gpu_warm_command_queue() && ds4_gpu_streaming_locked_bytes() == one;
+    usleep(3000000);
+    /* Never written, so the big buffers take no RAM. */
+    ds4_gpu_tensor *big[5];
+    const uint64_t part = ds4_gpu_recommended_working_set_size() / 4;
+    for (int i = 0; i < 5; i++) ok = (big[i] = ds4_gpu_tensor_alloc(part)) != NULL && ok;
+    ok = ok && ds4_gpu_warm_command_queue() && ds4_gpu_streaming_locked_bytes() == 0;
+    for (int i = 0; i < 5; i++) ds4_gpu_tensor_free(big[i]);
+    ds4_gpu_tensor_free(a);
+    ds4_gpu_cleanup();
+    fprintf(stderr, "Metal SSD keeps GPU memory locked until idle: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static int check_batch_cache(void *model, uint64_t bytes, uint64_t expert) {
     enum { T = 257 };
     const uint64_t tensor = E * expert;
@@ -368,6 +400,7 @@ int main(int argc, char **argv) {
     if (ok && D == 256) ok = check_seed_release(model, bytes, expert);
     ds4_gpu_print_memory_report("SSD expert test");
     if (ok) ok = check_mapping_lifetime();
+    if (ok && D == 256) ok = check_keep_locked();
     ds4_gpu_cleanup();
     munmap(model, bytes);
     fclose(file);

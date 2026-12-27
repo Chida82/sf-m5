@@ -221,6 +221,10 @@ int ds4_gpu_should_use_managed_kv_cache(uint64_t kv_cache_bytes, uint64_t contex
 void ds4_gpu_set_quality(bool quality);
 void ds4_gpu_set_glm_model(bool enabled);
 void ds4_gpu_set_ssd_streaming(bool enabled);
+/* Keep a streamed model's GPU memory locked for this long after the last work;
+ * 0 leaves it to macOS. Call before mapping the model. */
+void ds4_gpu_set_streaming_keep_locked(int seconds);
+uint64_t ds4_gpu_streaming_locked_bytes(void); /* 0 when released */
 int ds4_gpu_device_is_pre_m5_apple_silicon(void);
 /* M6 shares the M5 dispatch defaults and existing M5 rollback switches. */
 int ds4_gpu_device_is_m5_apple_silicon(void);

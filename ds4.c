@@ -32542,6 +32542,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
+        if (e->ssd_streaming)
+            ds4_gpu_set_streaming_keep_locked(opt->ssd_streaming_keep_locked_sec ?
+                                              opt->ssd_streaming_keep_locked_sec : 120);
         if (!ds4_engine_configure_streaming_auto_cache(e, opt->context_size) ||
             !ds4_engine_configure_streaming_cache_budget(e)) {
             ds4_engine_close(e);

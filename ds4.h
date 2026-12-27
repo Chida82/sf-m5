@@ -155,6 +155,7 @@ typedef struct {
     float directional_steering_ffn;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
+    int ssd_streaming_keep_locked_sec; /* 0: the default, 120 s; negative: off */
     uint64_t simulate_used_memory_bytes;
     bool warm_weights;
     bool quality;

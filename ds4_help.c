@@ -156,6 +156,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--ssd-streaming", "Metal: opt in to SSD-backed model streaming instead of full residency.");
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers. Either may be reduced to fit the model, graph, context, and backend working set.");
+    opt(fp, c, "--ssd-streaming-keep-locked N", "Seconds a streamed model stays locked in GPU memory after the last work, so that the next answer starts at once. Default: 120; 0 lets macOS unlock it after about 2.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
     opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: 2048; 4096 with --ssd-streaming.");
     if (full) {

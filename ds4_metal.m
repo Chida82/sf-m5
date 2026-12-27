@@ -1401,8 +1401,115 @@ static void ds4_gpu_invalidate_completion_counters(void) {
     g_dsv4_hc_producer_last_completion = nil;
 }
 
+/* --ssd-streaming: the model views and every owned tensor (expert pools, KV,
+ * graph buffers) in one residency set on the queue. The queue keepalive holds
+ * only what the queue's sets list: without this one macOS unlocks memory that no
+ * command used for 2 s, and locking it again piece by piece starts the next
+ * answer 8 to 20 s late. After g_stream_lock_keep_ms without GPU work the
+ * keepalive thread gives the memory back to macOS; the next command buffer locks
+ * it again in under a second. Only a hint: commands still bind what they use.
+ * MTLResidencySet is not thread-safe, hence the mutex. */
+static double ds4_gpu_now_ms(void);
+static id g_stream_lock_set;
+static pthread_mutex_t g_stream_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static double g_stream_lock_keep_ms; /* 0: off */
+static _Atomic double g_stream_lock_used_ms;
+static _Atomic int g_stream_locked;
+
+/* Call with the mutex held. */
+static void ds4_gpu_stream_lock_release(void) {
+    if (!g_stream_locked) return;
+    if (@available(macOS 15.0, *)) {
+        [g_queue removeResidencySet:g_stream_lock_set];
+        [g_stream_lock_set endResidency];
+    }
+    g_stream_locked = 0;
+}
+
+static void ds4_gpu_stream_lock_clear(void) {
+    pthread_mutex_lock(&g_stream_lock_mu);
+    ds4_gpu_stream_lock_release();
+    g_stream_lock_set = nil;
+    g_stream_lock_keep_ms = 0;
+    pthread_mutex_unlock(&g_stream_lock_mu);
+}
+
+static void ds4_gpu_stream_lock_change(id<MTLBuffer> buffer, bool add) {
+    if (!buffer || g_stream_lock_keep_ms <= 0) return;
+    if (@available(macOS 15.0, *)) {
+        bool over = false;
+        pthread_mutex_lock(&g_stream_lock_mu);
+        if (!g_stream_lock_set) {
+            MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+            desc.label = @"ds4_streaming";
+            g_stream_lock_set = [g_device newResidencySetWithDescriptor:desc error:nil];
+        }
+        if (add) {
+            /* A view over the routed experts, or an oversized cache, must never be pinned. */
+            over = [g_stream_lock_set allocatedSize] + buffer.length >
+                   [g_device recommendedMaxWorkingSetSize];
+            if (!over) [g_stream_lock_set addAllocation:buffer];
+        } else {
+            [g_stream_lock_set removeAllocation:buffer];
+        }
+        [g_stream_lock_set commit];
+        pthread_mutex_unlock(&g_stream_lock_mu);
+        if (over) {
+            ds4_gpu_stream_lock_clear();
+            fprintf(stderr, "ds4: SSD streaming: more GPU memory than macOS recommends; not keeping it locked between answers\n");
+        }
+    }
+}
+
+/* Every new command buffer: restart the idle count and lock the memory if it was released. */
+static void ds4_gpu_stream_lock_touch(void) {
+    if (!g_stream_lock_set) return;
+    g_stream_lock_used_ms = ds4_gpu_now_ms();
+    if (g_stream_locked) return;
+    if (@available(macOS 15.0, *)) {
+        static int reported;
+        pthread_mutex_lock(&g_stream_lock_mu);
+        if (g_stream_lock_set && !g_stream_locked) {
+            [g_queue addResidencySet:g_stream_lock_set];
+            [g_stream_lock_set requestResidency];
+            g_stream_locked = 1;
+        }
+        pthread_mutex_unlock(&g_stream_lock_mu);
+        if (!reported) {
+            reported = 1;
+            fprintf(stderr, "ds4: SSD streaming: GPU memory stays locked for %.0f s after the last work\n",
+                    g_stream_lock_keep_ms / 1000.0);
+        }
+    }
+}
+
+static void ds4_gpu_stream_lock_release_idle(void) {
+    pthread_mutex_lock(&g_stream_lock_mu);
+    if (ds4_gpu_now_ms() - g_stream_lock_used_ms >= g_stream_lock_keep_ms)
+        ds4_gpu_stream_lock_release();
+    pthread_mutex_unlock(&g_stream_lock_mu);
+}
+
+void ds4_gpu_set_streaming_keep_locked(int seconds) {
+    /* The keepalive thread is what releases the memory: without it, do not lock. */
+    const bool off = seconds <= 0 || getenv("DS4_METAL_NO_RESIDENCY") != NULL ||
+                     getenv("DS4_METAL_DISABLE_QUEUE_KEEPALIVE") != NULL;
+    g_stream_lock_keep_ms = off ? 0 : seconds * 1000.0;
+}
+
+uint64_t ds4_gpu_streaming_locked_bytes(void) {
+    uint64_t bytes = 0;
+    if (@available(macOS 15.0, *)) {
+        pthread_mutex_lock(&g_stream_lock_mu);
+        if (g_stream_locked) bytes = [g_stream_lock_set allocatedSize];
+        pthread_mutex_unlock(&g_stream_lock_mu);
+    }
+    return bytes;
+}
+
 static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *label) {
     [cb waitUntilCompleted];
+    g_stream_lock_used_ms = ds4_gpu_now_ms();
     if (getenv("DS4_METAL_CB_TIMES")) {
         static double prev_gpu_end;
         static uint64_t n_printed;
@@ -1437,6 +1544,7 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
 }
 
 static id<MTLCommandBuffer> ds4_gpu_new_command_buffer(void) {
+    ds4_gpu_stream_lock_touch();
     static int initialized;
     static int use_unretained;
     if (!initialized) {
@@ -2134,6 +2242,7 @@ static void ds4_gpu_progress_failed(void) {
 
 static void ds4_gpu_model_views_clear(void) {
     for (uint32_t i = 0; i < g_model_view_count; i++) {
+        ds4_gpu_stream_lock_change(g_model_views[i].buffer, false);
         g_model_views[i].buffer = nil;
         g_model_views[i].model_map = NULL;
         g_model_views[i].model_size = 0;
@@ -2148,6 +2257,8 @@ static void ds4_gpu_model_views_remove_map(const void *model_map) {
     for (uint32_t i = 0; i < g_model_view_count; i++) {
         if (g_model_views[i].model_map != model_map)
             g_model_views[kept++] = g_model_views[i];
+        else
+            ds4_gpu_stream_lock_change(g_model_views[i].buffer, false);
     }
     for (uint32_t i = kept; i < g_model_view_count; i++)
         g_model_views[i] = (ds4_gpu_model_view){0};
@@ -2363,6 +2474,7 @@ static int ds4_gpu_add_model_view_range(
         g_model_views[g_model_view_count].model_offset = page_model_offset + off;
         g_model_views[g_model_view_count].bytes = view_bytes;
         g_model_view_count++;
+        ds4_gpu_stream_lock_change(buffer, true);
 
         g_model_wrap_count++;
         g_model_wrap_bytes += view_bytes;
@@ -9186,6 +9298,7 @@ static ds4_gpu_tensor *ds4_gpu_tensor_alloc_options(uint64_t bytes, MTLResourceO
                     (double)live_snap / (1024.0 * 1024.0),
                     (double)peak_snap / (1024.0 * 1024.0));
         }
+        ds4_gpu_stream_lock_change(tensor.buffer, true);
         return (__bridge_retained ds4_gpu_tensor *)tensor;
     }
 }
@@ -9267,6 +9380,7 @@ void ds4_gpu_tensor_free(ds4_gpu_tensor *tensor) {
         }
         DS4MetalTensor *obj = (__bridge_transfer DS4MetalTensor *)tensor;
         if (owner) {
+            ds4_gpu_stream_lock_change(obj.buffer, false);
             if (ds4_gpu_trace_allocs()) {
                 fprintf(stderr,
                         "ds4: Metal tensor free %.3f MiB live %.3f MiB peak %.3f MiB\n",
@@ -11468,6 +11582,7 @@ static void *ds4_gpu_queue_keepalive_thread(void *arg) {
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
             [cb commit];
+            ds4_gpu_stream_lock_release_idle();
         }
         for (uint64_t slept = 0; slept < period_ms && !g_queue_keepalive_stop; slept += 50)
             usleep(50000);
@@ -11995,6 +12110,7 @@ void ds4_gpu_cleanup(void) {
         g_model_buffer_cache_over_limit = 0;
         ds4_gpu_model_residency_clear();
         ds4_gpu_weight_residency_clear();
+        ds4_gpu_stream_lock_clear();
         ds4_gpu_model_views_clear();
         [g_pipeline_cache removeAllObjects];
         g_pipeline_cache = nil;

@@ -45,6 +45,22 @@ by every token, and paging them back in delays generation after a prompt.
 An oversized expert cache can displace those weights and slow decoding.
 More cache helps only while the rest of the working set still fits.
 
+## Pauses between answers
+
+The model's GPU memory stays locked in RAM for 120 seconds after the last work,
+so that the next answer starts at once. Then macOS can have it back, and the
+next answer takes about a second longer to start. To change the time:
+
+```sh
+./sf-m5-server --ssd-streaming --ssd-streaming-keep-locked 600
+```
+
+With `0` macOS unlocks the memory after about 2 seconds, and with Flash an answer
+after a pause starts 5 to 20 seconds late. A longer time leaves less RAM to other
+applications while the server is idle. Requires macOS 15.
+
+## Memory limits
+
 More context and more server sessions consume more memory. Disabling the
 memory guard is not a remedy for insufficient RAM.
 
