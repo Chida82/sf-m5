@@ -23236,6 +23236,14 @@ bool ds4_token_is_stop(ds4_engine *e, int token) {
     return e ? vocab_token_is_generation_stop(&e->vocab, token) : false;
 }
 
+bool ds4_token_is_thinking_control(ds4_engine *e, int token) {
+    if (!e || token < 0) return false;
+    return (e->vocab.think_start_id >= 0 &&
+            token == e->vocab.think_start_id) ||
+           (e->vocab.think_end_id >= 0 &&
+            token == e->vocab.think_end_id);
+}
+
 bool ds4_token_is_stop_for_think_mode(
         ds4_engine      *e,
         int              token,
