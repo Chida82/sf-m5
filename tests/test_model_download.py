@@ -16,6 +16,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 NANO_REPO = "antirez/mistral-5-nano-gguf"
 FLASH_REPO = "antirez/mistral-5-flash-gguf"
+LIVE_REPO = "chida82/mistral-5-flash-live-gguf"
 NANO_BEST = "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf"
 FLASH_BEST = "NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf"
 LINK = "mistral5.gguf"
@@ -31,6 +32,8 @@ COMPONENTS = {
                  "f7a93bd187730be9dc06eb809030b7d6fa70901f02431083f95b95ebf1770101"),
     "nano-smallest": (NANO_REPO, "NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf", 36251665792,
                       "9c5a7cecf1d1e9fa289a086d7d9408991cb4bfe457b981a2d6983582dfe2d6cb"),
+    "flash-live": (LIVE_REPO, "NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf", 211983762816,
+                   "37cafdd696bfd5af7a528f1656a64a92f03e176310838b11e3590521009beb70"),
     "flash-best": (FLASH_REPO, FLASH_BEST, 243008308608,
                    "2014790432c82d61df1ee5089be0dfc91ac8685097d6c4e8cdfa54726241b519"),
     "flash-balanced": (FLASH_REPO, "NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf", 158274979200,

@@ -34,7 +34,9 @@ anything. For instance, on a 64 GB Mac I would run
 Only `nano-best` updates `mistral5.gguf`; run the others with `-m gguf/<file>`.
 
 Pick one GGUF from [Nano](https://huggingface.co/antirez/mistral-5-nano-gguf)
-or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). All nine
+or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). `flash-live`
+is [ours](https://huggingface.co/chida82/mistral-5-flash-live-gguf): `flash-best`
+without the weights that cannot matter, for `sf-m5` only (`SSD_STREAMING.md`). All
 include Q8_0 dense projections, MTP and the model's BF16 image encoder.
 Even `best` uses Q8_0 for the dense weights. It keeps both routed expert
 matrices in Mistral's original MXFP4.
@@ -46,6 +48,7 @@ matrices in Mistral's original MXFP4.
 | `nano-compact` | 36.82 GiB | Q2_K | Q2_K |
 | `nano-tq2` | 33.76 GiB | TQ2 | TQ2_5 |
 | `nano-smallest` | 33.76 GiB | IQ2_XXS | Q2_K |
+| `flash-live` | 197.43 GiB | MXFP4 | MXFP4 |
 | `flash-best` | 226.32 GiB | MXFP4 | MXFP4 |
 | `flash-balanced` | 147.41 GiB | Q2_K | Q2_K |
 | `flash-tq2` | 133.75 GiB | TQ2 | TQ2_5 |

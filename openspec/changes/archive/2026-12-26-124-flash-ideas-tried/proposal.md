@@ -33,8 +33,9 @@ Two runs of the same build differ by about 0.5%.
 | Another eviction rule | Replayed: 13 rules, 4 answers | The best one reads 8, 6 and 2% less on three answers, 1% more on the fourth | Worth 1-2% of speed. Past use does not tell which expert comes back: knowing the future would read 30-64% less |
 | Popular experts loaded at start (from #1487) | Replayed | First short message: 5,187 reads become 3,167 on code, 5,156 become 3,109 on prose. Then nothing | About 2 s, once per start |
 | Each read split in four | Run, 5,423 experts | 14.36, against 14.35-14.45 | Two reads together already get all the SSD gives, 13-17 GB/s |
-| Experts packed in one file (#848) | Not built | | Order on disk is not what limits: see the row above |
+| Experts packed in one file (#848) | Read test of `130`, 2026-12-27 | 12.3-14.1 GB/s in any order | Order on disk is not what limits |
 | Reads that skip the file cache | Run, 5,423 experts | 13.59 (-6%) | The file cache still holds some of the experts just evicted |
+| Packing the experts with fewer zeros too, from 10 or 15% of dead columns instead of 25 (2026-12-27, after `128`) | Counted on the weights | 5,634 or 6,169 packed experts instead of 4,697, 0.7-0.8% fewer pages | About 60 more experts in the 7,378 of RAM |
 | Experts compressed without loss | Measured on the weights | 3.87-3.90 bits of information in every 4 | 92-95% of the size at best, and they would have to be unpacked |
 | 6,948 experts in RAM (76 GiB) | Run | +3.5% over 6,400 | 6 GiB more, and a peak of 105.3 GiB. Going over 108.8 froze the Mac in `sf-ds4-1flash` (`795`) |
 

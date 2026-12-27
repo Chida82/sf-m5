@@ -253,9 +253,10 @@ GGUFs live once in the shared Hugging Face cache; `download.sh` runs
 copies a GGUF into the repository.
 
 ```sh
-./download.sh                 # list the seven files
+./download.sh                 # list the files
 ./download.sh nano-best       # 54.49 GiB, also links ./mistral5.gguf (the default -m)
-./download.sh flash-best      # 226.32 GiB
+./download.sh flash-live      # 197.43 GiB, for sf-m5 only, with --ssd-streaming
+./download.sh flash-best      # 226.32 GiB, antirez's original
 ./download.sh flash-balanced  # 147.41 GiB
 ```
 
@@ -265,6 +266,7 @@ copies a GGUF into the repository.
 | `nano-balanced` | MXFP4 up, Q2_K down | 45.66 GiB |
 | `nano-compact` | Q2_K | 36.82 GiB |
 | `nano-smallest` | IQ2_XXS up, Q2_K down | 33.76 GiB |
+| `flash-live` | MXFP4, without the weights that cannot matter | 197.43 GiB |
 | `flash-best` | MXFP4 | 226.32 GiB |
 | `flash-balanced` | calibrated Q2_K | 147.41 GiB |
 | `flash-smallest` | IQ2_XXS up, Q2_K down | 133.75 GiB |
@@ -277,7 +279,7 @@ a locally built file instead of downloading one (`com-steering/README.md`).
 ```sh
 ./sf-m5 -p "Explain the CAP theorem in three sentences."
 ./sf-m5 --mtp -p "..."                      # built-in MTP speculative decoding
-./sf-m5 -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf \
+./sf-m5 -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf \
         --ssd-streaming -p "..."            # Flash on a 128 GB Mac
 ./sf-m5-server --ctx 262144 --mtp           # OpenAI/Anthropic-compatible server, port 8006
 ```
@@ -286,8 +288,9 @@ Flash does not fit in 128 GB of RAM: `--ssd-streaming` keeps the dense
 weights resident and reads routed experts from the SSD into a GPU cache
 (about 70 GiB by default on a 128 GB Mac with `--ctx 131072`;
 `--ssd-streaming-cache-experts` changes it). `docs/SSD_STREAMING.md` and `docs/MISTRAL5.md` explain the
-mechanism. Run `--write-live-experts` once to make Flash about 18% faster with an
-extra file of 24 GB (`docs/SSD_STREAMING.md`, "Live-expert file for Flash").
+mechanism. `flash-live` is `flash-best` without the expert weights that cannot
+matter: same output, about 18% faster (`docs/SSD_STREAMING.md`, "Flash without its
+dead expert weights").
 
 ## Vision
 

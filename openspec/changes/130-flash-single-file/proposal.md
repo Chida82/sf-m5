@@ -29,6 +29,8 @@ So the file keeps the banks of the GGUF, and there is no speed to expect from it
 - The engine reads it. The banks have fewer experts than the model, so an expert
   is found by its place among the whole ones. Without `--ssd-streaming`, on the
   CPU, or with less than 24 GB of expert cache it stops with an error.
+- The file is public on Hugging Face, `chida82/mistral-5-flash-live-gguf`, and
+  `./download.sh flash-live` fetches it. The `m5-flash` service uses it.
 - `make cpu` links again: `--write-live-experts` (`118`) had no CPU version.
 
 ## Results (Flash, 70 GB of experts, `--mtp`)

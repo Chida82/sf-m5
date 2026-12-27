@@ -34,4 +34,5 @@ python3 gguf-tools/quality-testing/compare_scores.py /tmp/old.tsv /tmp/new.tsv
 `regex` release.
 
 `mistral5_single_file.py` joins the Flash GGUF and its live-expert file in one
-smaller GGUF for `sf-m5` (`docs/SSD_STREAMING.md`, "The same in one GGUF").
+smaller GGUF for `sf-m5` (`docs/SSD_STREAMING.md`, "Flash without its dead
+expert weights").

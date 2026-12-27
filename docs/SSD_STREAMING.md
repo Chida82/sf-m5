@@ -45,46 +45,39 @@ by every token, and paging them back in delays generation after a prompt.
 An oversized expert cache can displace those weights and slow decoding.
 More cache helps only while the rest of the working set still fits.
 
-## Live-expert file for Flash
+## Flash without its dead expert weights
 
 In Flash, one expert in four has at least a quarter of the columns of its `down`
 matrix filled with zeros, so the `up` rows that feed them do not matter either.
-This copies the rest of those experts to a file, once:
+`./download.sh flash-live` fetches a GGUF without those weights:
+
+```sh
+./download.sh flash-live
+./sf-m5 -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf --ssd-streaming -p "..."
+```
+
+The useless weights are neither read, nor kept, nor computed, so the same 70 GB
+hold 7,378 experts instead of 6,425. Answers are about 18% faster than with
+`flash-best`, and the output is the same bit for bit. The startup report says
+`live weights only`. Only `sf-m5` reads this file, with `--ssd-streaming` and an
+expert cache of at least 24 GB; upstream ds4 and the parity check need
+`flash-best`. Nano has too few of these weights.
+
+To make it from `flash-best`, with 280 GB of free space:
 
 ```sh
 ./sf-m5 -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf --write-live-experts
+python3 gguf-tools/mistral5_single_file.py gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf \
+    ~/.sf/m5/models/live-*.experts NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf
 ```
 
-It takes a few minutes and 24 GB in `~/.sf/m5/models`, and compares every weight
-with the GGUF. From then on `--ssd-streaming` uses it by itself: the startup
-report says `live weights only`. The useless weights are neither read, nor kept,
-nor computed, so the same 70 GB hold 7,378 experts instead of 6,425. Answers are
-about 18% faster, and the output is the same bit for bit.
-
-A file made before `128` has another name, holds only `up` rows and is not used
-any more: make the new one, then delete it.
-
-The file belongs to the weights it was made from: another GGUF ignores it and
-needs its own. A truncated file, or one with a damaged index, is ignored with a
-message; weights damaged later on the disk are not detected, as in a GGUF. Deleting
-it is always safe. `DS4_M5_LIVE=0` ignores it for one run. Below 2,048 experts of
-cache it is not used. Nano has too few of these weights.
-
-### The same in one GGUF
-
-`gguf-tools/mistral5_single_file.py` puts the GGUF and its live-expert file
-together, and leaves out the whole copy of the 4,697 experts:
-
-```sh
-python3 gguf-tools/mistral5_single_file.py FLASH.gguf ~/.sf/m5/models/live-*.experts OUT.gguf
-./sf-m5 -m OUT.gguf --ssd-streaming -p "..."
-```
-
-It takes 212 GB instead of 267, two and a half minutes to write and compare with
-the originals, and 232 GB of free space. Speed and output are those of the two
-files: this saves space, not time. Only `sf-m5` reads it, with `--ssd-streaming`
-and an expert cache of at least 24 GB; upstream ds4 and the parity check need the
-original GGUF.
+The first command writes a file of 24 GB with the packed experts, the second one
+puts it in the GGUF instead of the whole ones. Both compare every weight with the
+original. The first file is enough on its own: with `flash-best`,
+`--ssd-streaming` finds it and is as fast as with `flash-live`, for 55 GB more on
+the disk. It belongs to the weights it was made from, another GGUF ignores it, and
+deleting it is always safe. `DS4_M5_LIVE=0` ignores it for one run, and below
+2,048 experts of cache it is not used.
 
 ## Pauses between answers
 

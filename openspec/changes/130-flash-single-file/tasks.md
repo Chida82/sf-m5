@@ -9,4 +9,9 @@
       *Server: one order only.*
 - [x] 2.3 Run `make test`, `make test-mistral5`, `make test-metal-ssd-experts` and `make test-metal-ssd-reuse`
       *51 PASS and one SKIP (NumPy) in `test-mistral5`.*
-- [ ] 3.1 Owner: decide whether the service uses it, and whether to publish it on Hugging Face
+- [x] 3.1 Owner: decide whether the service uses it, and whether to publish it on Hugging Face
+      *Both, 2026-12-27.*
+- [x] 3.2 Add `flash-live` to `download.sh` and its test, and point `m5-flash` of `sfctl/sf-m5.conf` at it
+- [ ] 3.3 Upload it with its card and license; verify the hash on the Hub is the one of the local file
+- [ ] 3.4 Put the local file in the Hugging Face cache without a second copy; verify `./download.sh flash-live` downloads nothing
+- [ ] 3.5 Update the installed service and start `m5-flash`; verify an answer and its speed

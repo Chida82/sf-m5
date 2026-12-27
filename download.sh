@@ -3,6 +3,7 @@ set -eu
 
 NANO_REPO=antirez/mistral-5-nano-gguf
 FLASH_REPO=antirez/mistral-5-flash-gguf
+LIVE_REPO=chida82/mistral-5-flash-live-gguf
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
 case "$OUT_DIR" in /*) ;; *) OUT_DIR="$ROOT/$OUT_DIR" ;; esac
@@ -27,8 +28,11 @@ Nano (95B, 7B active):
                    compact.
 
 Flash (422B, 24B active; needs --ssd-streaming below ~256 GB of RAM):
-  flash-best       226.32 GiB. Both expert matrices in MXFP4: the best
-                   Flash quality, the most disk space and SSD reads.
+  flash-live       197.43 GiB. flash-best without the expert weights that
+                   cannot matter: same output, smaller and about 18% faster.
+                   Start here. Only sf-m5 reads it, with --ssd-streaming.
+  flash-best       226.32 GiB. Both expert matrices in MXFP4: antirez's
+                   original, needed to compare with upstream ds4.
   flash-balanced   147.41 GiB. Calibrated Q2_K: 79 GiB less than best,
                    at some cost to quality, especially on code.
   flash-tq2        133.75 GiB. Trellis two-bit experts: the size of
@@ -61,6 +65,8 @@ case "$1" in
                     EXPECTED_BYTES=36251665792; EXPECTED_SHA=f7a93bd187730be9dc06eb809030b7d6fa70901f02431083f95b95ebf1770101 ;;
     nano-smallest)  REPO=$NANO_REPO; FILE=NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf
                     EXPECTED_BYTES=36251665792; EXPECTED_SHA=9c5a7cecf1d1e9fa289a086d7d9408991cb4bfe457b981a2d6983582dfe2d6cb ;;
+    flash-live)     REPO=$LIVE_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf
+                    EXPECTED_BYTES=211983762816; EXPECTED_SHA=37cafdd696bfd5af7a528f1656a64a92f03e176310838b11e3590521009beb70 ;;
     flash-best)     REPO=$FLASH_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf
                     EXPECTED_BYTES=243008308608; EXPECTED_SHA=2014790432c82d61df1ee5089be0dfc91ac8685097d6c4e8cdfa54726241b519 ;;
     flash-balanced) REPO=$FLASH_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf
@@ -150,6 +156,7 @@ if [ "$LINK" -eq 1 ]; then
     echo "Run ./sf-m5; add --mtp for speculative decoding."
 else
     case "$FILE" in
+        *-live.gguf) echo "Run ./sf-m5 -m $OUT --ssd-streaming; ./mistral5.gguf is left as it was." ;;
         *Flash*) echo "Run ./sf-m5 -m $OUT --ssd-streaming (below ~256 GB of RAM); ./mistral5.gguf is left as it was." ;;
         *) echo "Run ./sf-m5 -m $OUT; ./mistral5.gguf is left as it was." ;;
     esac
