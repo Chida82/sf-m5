@@ -57,3 +57,9 @@ shows the affected paths: `responses-visible`, `thinking-visible` and
 | third, from disk | 9 | 10 | 10 |
 
 The missing token was the `</s>`. The live chat turn went from 13 to 14.
+
+## Superseded by the 859d538 sync (2026-12-27)
+
+Upstream made the same fix in `bc4712c`, reading the token from the engine; its
+version replaces this one. `mistral5_visible_eos` still passes, live and from
+disk.

@@ -619,6 +619,64 @@ def detect_gpu_flag() -> str | None:
     return None
 
 
+def gguf_tensors(f) -> list[tuple[str, tuple[int, ...], int, int, int]]:
+    """Name, shape, type, file position of the type, file position of the data."""
+    def num(fmt: str) -> int:
+        return struct.unpack("<" + fmt, f.read(struct.calcsize(fmt)))[0]
+
+    def skip(kind: int) -> None:
+        if kind == 8:
+            f.seek(num("Q"), 1)
+        elif kind == 9:
+            item, count = num("I"), num("Q")
+            for _ in range(count):
+                skip(item)
+        else:
+            f.seek((1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)[kind], 1)
+
+    assert f.read(8) == b"GGUF\x03\0\0\0"
+    n_tensors, n_kv = num("Q"), num("Q")
+    for _ in range(n_kv):
+        f.seek(num("Q"), 1)
+        skip(num("I"))
+    found = []
+    for _ in range(n_tensors):
+        name = f.read(num("Q")).decode()
+        dims = tuple(num("Q") for _ in range(num("I")))
+        found.append((name, dims, f.tell(), num("I"), num("Q")))
+    base = m5c.align_up(f.tell())
+    return [(name, dims, kind, pos, base + off) for name, dims, pos, kind, off in found]
+
+
+def make_trellis_fixture(src: str, dst: str) -> None:
+    """Mix new and legacy blocks in the same tiny model, without a Metal encoder."""
+    import shutil
+    import random
+    shutil.copyfile(src, dst)
+    rng = random.Random(123)
+    seen = set()
+    with open(dst, "r+b") as f:
+        for name, dims, kind, pos, start in gguf_tensors(f):
+            if not re.fullmatch(r"(blk\.\d+|mtp)\.ffn_(gate|up|down)_exps\.weight", name):
+                continue
+            down = name.endswith(".ffn_down_exps.weight")
+            assert kind == (m5c.QTYPE_Q2_K if down else m5c.QTYPE_IQ2_XXS)
+            seen.add(kind)
+            f.seek(pos)
+            f.write(struct.pack("<I", 129 if down else 128))  # TQ2_5, TQ2
+            # Leave every third block alone. The code bits needn't model
+            # any particular distribution, but cover the full 32/40 bits.
+            for i in range(math.prod(dims) // 256):
+                if i % 3:
+                    f.seek(start + i * (84 if down else 66))
+                    bits = rng.getrandbits(640 if down else 512)
+                    if down:
+                        f.write(bits.to_bytes(80, "little") + struct.pack("<ee", -0.02, -0.03))
+                    else:
+                        f.write(struct.pack("<e", -0.02) + bits.to_bytes(64, "little"))
+    assert len(seen) == 2
+
+
 def test_metal_vs_cpu_parity(tmp: str) -> None:
     """Verify exact GPU (Metal/CUDA/ROCm)-vs-CPU parity across F32, BF16, Q8_0,
     Q8_0+MXFP4, dense + DSA, score + logit bias spaces, batched/chunked/1-by-1
@@ -722,7 +780,9 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
     # A full expert tile, partial tiles, and a final decode-sized tail.
     # The cache holds only one layer plus three experts. Physical slots can
     # differ from the router IDs on every pass through the same layer.
-    for label in ("m5_f32_iq2_exps", "m5_f32_q2k_exps", "m5_f32_mixed_exps"):
+    make_trellis_fixture(os.path.join(tmp, "m5_f32_iq2_exps.gguf"),
+                          os.path.join(tmp, "m5_f32_trellis.gguf"))
+    for label in ("m5_f32_iq2_exps", "m5_f32_q2k_exps", "m5_f32_mixed_exps", "m5_f32_trellis"):
         gguf = os.path.join(tmp, label + ".gguf")
         ids = [1] + [65 + i % 23 for i in range(195)]
 
@@ -745,6 +805,16 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         assert max(error, ssd_error) <= f32_tol, (label, error, ssd_error)
         # HIP may fuse products differently across lanes in a route tile.
         assert delta <= (1e-5 if gpu_flag == "--rocm" else 0), (label, delta)
+        if label == "m5_f32_trellis":
+            # Exercise the default grouped kernel and the single-token
+            # path. Check real routing, including physical cache slots.
+            for chunk in (1, 97):
+                fast = rows(gpu_flag, chunk=chunk)
+                disk = rows(gpu_flag, *ssd, chunk=chunk)
+                assert len(fast) == len(disk) == len(cpu)
+                assert max(abs(a - b) for a, b in zip(fast, disk)) <= 1e-5
+                for i in range(0, len(cpu), 1024):
+                    assert cosine(cpu[i:i+1024], fast[i:i+1024]) > 0.99999, (label, i // 1024)
         if gpu_flag == "--rocm" and label == "m5_f32_mixed_exps":
             # The fast MXFP4 product splits activations into three BF16
             # terms. Compare it to the same full-precision CPU reference.
@@ -1045,7 +1115,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
 def test_mtp_speculative_parity(tmp: str) -> None:
     """Verify embedded Mistral 5 MTP speculative decoding (--mtp / --mtp-timing)
     is byte-for-byte identical to plain greedy decoding across CPU, GPU (Metal/CUDA/ROCm),
-    and GPU SSD streaming on both F32+DSA and Q8_0+MXFP4 checkpoints."""
+    and GPU SSD streaming, including a quantized MoE predictor."""
     lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
     gpu_flag = detect_gpu_flag()
 
@@ -1054,6 +1124,7 @@ def test_mtp_speculative_parity(tmp: str) -> None:
         ("m5_mtp_q8_mxfp4", "q8_0", "mxfp4", "--with-mtp"),
         ("m5_moe_mtp_f32_dsa", "f32", None, "--with-moe-mtp"),
         ("m5_moe_mtp_iq2", "q8_0", "iq2_xxs", "--with-moe-mtp"),
+        ("m5_moe_mtp_tq2", "q8_0", "tq2", "--with-moe-mtp"),
         ("m5_moe_mtp_q8_mxfp4", "q8_0", "mxfp4", "--with-moe-mtp"),
     ):
         gguf = os.path.join(tmp, f"{label}.gguf")
@@ -1063,9 +1134,12 @@ def test_mtp_speculative_parity(tmp: str) -> None:
             "--quant", quant, "--bias-space", "logit",
             "--with-dsa", mtp_flag,
         ]
-        if exp_quant:
-            conv += ["--expert-quant", exp_quant]
-        run(conv)
+        if exp_quant == "tq2":
+            make_trellis_fixture(os.path.join(tmp, "m5_moe_mtp_iq2.gguf"), gguf)
+        else:
+            if exp_quant:
+                conv += ["--expert-quant", exp_quant]
+            run(conv)
 
         base_args = ["-m", gguf, "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
         p_cpu = run([DS4_BIN, "--cpu", *base_args], env=lock_env, binary=True)
@@ -1135,9 +1209,9 @@ def _write_forced_mtp_gguf(path: str, target: int, draft: int) -> None:
 
 
 def test_mtp_drafted_stop_token(tmp: str) -> None:
-    """A stop token drafted by the MTP head must not be evaluated: ds4-server
-    would rewind to the token before it, and a Mistral 5 session cannot step
-    back, so the whole prompt would be prefilled again."""
+    """A stop token drafted by the MTP head ends the turn on the first token of
+    an accepted pair: the server steps back once. test_m5_mtp_rewind checks
+    that the step back keeps the session."""
     if not os.path.exists(DS4_SERVER_BIN):
         print("[SKIP] mtp_drafted_stop_token (sf-m5-server not built)")
         return
@@ -1197,13 +1271,13 @@ def test_mtp_drafted_stop_token(tmp: str) -> None:
             assert got == (want_text, want_finish, want_tokens), f"{label} {backend}: {got!r}"
             with open(trace, encoding="utf-8", errors="replace") as f:
                 trace_text = f.read()
-            assert "speculative boundary rewind" not in trace_text, \
-                f"{label} {backend}: the server rewound a Mistral 5 session after an MTP cycle"
+            rewinds = trace_text.count("speculative boundary rewind")
+            assert rewinds == (label == "accepted_stop"), f"{label} {backend}: {rewinds} rewinds"
             if label == "accepted_pair":
                 # Without this the cases above would also pass with MTP off.
                 assert "Mistral 5 MTP stats: cycles=1 accepted=1" in stderr, \
                     f"{label} {backend}: MTP did not accept the drafted pair:\n{stderr}"
-        print(f"[PASS] mtp_drafted_stop_token ({label}): {', '.join(backends)}, no rewind")
+        print(f"[PASS] mtp_drafted_stop_token ({label}): {', '.join(backends)}")
 
 
 def test_mistral5_visible_eos(tmp: str) -> None:

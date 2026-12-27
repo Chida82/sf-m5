@@ -72,4 +72,5 @@ on 2026-12-26 and 27, tokens/s on code:
 - **Flash in 2 bits, "trellis"**, published upstream on 2026-12-26: 144 GB instead
   of 243, so many more experts would fit in RAM. Upstream reports the same next
   token as MXFP4 85% of the time in English and 79% in Italian. That is a choice
-  of quality, for the owner, and it needs a sync first.
+  of quality, for the owner. The code to read it came with the 859d538 sync;
+  the file was not downloaded.

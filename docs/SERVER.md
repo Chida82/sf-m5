@@ -45,6 +45,9 @@ returned separately from visible text in each API's native form. Standard
 sampling and output-budget fields are supported; explicit request parameters
 take precedence over defaults.
 
+The server sends an SSE comment every five seconds during quiet
+stretches of generation, for instance when reasoning is hidden.
+
 The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
 Use `think:false`, a disabled
 thinking object, or a non-thinking model alias for direct answers.
@@ -80,8 +83,12 @@ For an older text-only GGUF, pass the matching `--vision FILE` as described in t
 
 OpenAI chat and Responses accept inline PNG/JPEG data URIs. Anthropic accepts
 base64 image sources. Remote URLs and server-side file paths are rejected.
-Image blocks preserve their order in the request. The limit is 16 images and
-a 64 MiB HTTP body.
+Image blocks preserve their order. A request can contain up to 256 images
+and the HTTP body can be at most 64 MiB, including base64 overhead.
+
+For replays the server keeps a cache of image embeddings.
+It grows on demand up to 1/128 of physical memory, with a minimum budget
+of 128 MiB and a maximum of 1 GiB.
 
 ## Disk KV cache
 

@@ -63,6 +63,7 @@ uint32_t ds4_gpu_v41_off(void);
  * own; ds4_gpu_weight_residency replaces that set, n == 0 releases it. */
 /* Model views and weights built at load skip hazard tracking (call before the model is mapped). */
 void ds4_gpu_set_model_untracked_default(int on);
+int ds4_gpu_set_trellis(bool enabled);
 
 ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes);
 ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes);

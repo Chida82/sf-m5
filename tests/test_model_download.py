@@ -27,12 +27,16 @@ COMPONENTS = {
                       "e935991be58f1984d767266063a83bf953249ddfc07d1a5d473ca23afb7dd42a"),
     "nano-compact": (NANO_REPO, "NemoChonk-Nano-95B-A7B-Preview-Q8_0-Q2_K.gguf", 39535805824,
                      "24db6b0a66070b27be69cdd73a6a8604e86de53a7bc2af3f26129d45223ba2b2"),
+    "nano-tq2": (NANO_REPO, "NemoChonk-Nano-95B-A7B-Preview-Q8_0-TQ2-TQ2_5-block.gguf", 36251665792,
+                 "f7a93bd187730be9dc06eb809030b7d6fa70901f02431083f95b95ebf1770101"),
     "nano-smallest": (NANO_REPO, "NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf", 36251665792,
                       "9c5a7cecf1d1e9fa289a086d7d9408991cb4bfe457b981a2d6983582dfe2d6cb"),
     "flash-best": (FLASH_REPO, FLASH_BEST, 243008308608,
                    "2014790432c82d61df1ee5089be0dfc91ac8685097d6c4e8cdfa54726241b519"),
     "flash-balanced": (FLASH_REPO, "NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf", 158274979200,
                        "83381daff64de58265787abe2f41cb5ce6aac0e5bd5daba342931fcb008ea470"),
+    "flash-tq2": (FLASH_REPO, "NemoChonk-Flash-422B-A24B-Preview-Q8_0-TQ2-TQ2_5-layer.gguf", 143609595264,
+                  "95aef41ac83616e5e6bc51611539b3a4a114448b9f9ac4dbfef3e16db35a45c2"),
     "flash-smallest": (FLASH_REPO, "NemoChonk-Flash-422B-A24B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf", 143609595264,
                        "82751e3a9b1fb5b5f7520e633ebb6ec414adb2e40539d7017aecdfc0e2b7e5f6"),
 }
@@ -57,18 +61,15 @@ class DownloadTests(unittest.TestCase):
         self.out = self.root / "gguf files"
         self.script = self.root / "download.sh"
         text = (ROOT / "download.sh").read_text()
-        for _, name, size, sha in COMPONENTS.values():
+        steered = (None, STEERED, COMPONENTS["nano-best"][2], STEERED_SHA)
+        for _, name, size, sha in (*COMPONENTS.values(), steered):
             data = payload(name)
-            self.assertIn(str(size), text)
-            self.assertIn(sha, text)
-            text = text.replace(str(size), str(len(data)))
-            text = text.replace(sha, hashlib.sha256(data).hexdigest())
-        self.assertIn(STEERED_SHA, text)
-        text = text.replace(STEERED_SHA, hashlib.sha256(payload(STEERED)).hexdigest())
-        # Its size is nano-best's, already replaced above: give it its own.
-        head, tail = text.split(f"FILE={STEERED}")
-        tail = tail.replace(str(len(payload(NANO_BEST))), str(len(payload(STEERED))), 1)
-        self.script.write_text(f"{head}FILE={STEERED}{tail}")
+            # Some files share their size: replace it together with the checksum.
+            identity = f"EXPECTED_BYTES={size}; EXPECTED_SHA={sha}"
+            self.assertIn(identity, text)
+            text = text.replace(
+                identity, f"EXPECTED_BYTES={len(data)}; EXPECTED_SHA={hashlib.sha256(data).hexdigest()}")
+        self.script.write_text(text)
         repos = {name: repo for repo, name, _, _ in COMPONENTS.values()}
         hf = self.bin / "hf"
         hf.write_text("""#!/usr/bin/env python3

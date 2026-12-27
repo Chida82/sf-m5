@@ -75,3 +75,10 @@ Still failing, on `main` too, and not touched here: the last case,
 `tensor_parallel_parity`. `ds4_engine_tp_bind` is a stub that refuses, so
 `--tensor-parallel` cannot start in this child, although `AGENTS.md` says the
 TP plumbing is kept.
+
+## Superseded by the 859d538 sync (2026-12-27)
+
+Upstream fixed the rewind in `6cb0936`; its version replaces the #1497 port
+above. The #1432 part is gone too: without it a drafted stop token costs one
+rewind and no replay. On Nano, twelve greedy requests with `--mtp` gave the same
+text with and without it, in 42.5 and 43.0 s.

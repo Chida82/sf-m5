@@ -21,6 +21,8 @@ Nano (95B, 7B active):
   nano-balanced    45.66 GiB. MXFP4 up, Q2_K down: almost 9 GiB less with
                    little loss in quality. For a 64 GB Mac.
   nano-compact     36.82 GiB. Q2_K on both matrices; a bigger loss on code.
+  nano-tq2         33.76 GiB. Trellis two-bit experts: the smallest size, with
+                   lower perplexity than nano-smallest.
   nano-smallest    33.76 GiB. IQ2_XXS up, Q2_K down; slightly worse than
                    compact.
 
@@ -29,6 +31,8 @@ Flash (422B, 24B active; needs --ssd-streaming below ~256 GB of RAM):
                    Flash quality, the most disk space and SSD reads.
   flash-balanced   147.41 GiB. Calibrated Q2_K: 79 GiB less than best,
                    at some cost to quality, especially on code.
+  flash-tq2        133.75 GiB. Trellis two-bit experts: the size of
+                   flash-smallest, with lower perplexity.
   flash-smallest   133.75 GiB. IQ2_XXS up, Q2_K down: 14 GiB less than
                    balanced with a small further loss in quality.
 
@@ -53,12 +57,16 @@ case "$1" in
                     EXPECTED_BYTES=49023321472; EXPECTED_SHA=e935991be58f1984d767266063a83bf953249ddfc07d1a5d473ca23afb7dd42a ;;
     nano-compact)   REPO=$NANO_REPO; FILE=NemoChonk-Nano-95B-A7B-Preview-Q8_0-Q2_K.gguf
                     EXPECTED_BYTES=39535805824; EXPECTED_SHA=24db6b0a66070b27be69cdd73a6a8604e86de53a7bc2af3f26129d45223ba2b2 ;;
+    nano-tq2)       REPO=$NANO_REPO; FILE=NemoChonk-Nano-95B-A7B-Preview-Q8_0-TQ2-TQ2_5-block.gguf
+                    EXPECTED_BYTES=36251665792; EXPECTED_SHA=f7a93bd187730be9dc06eb809030b7d6fa70901f02431083f95b95ebf1770101 ;;
     nano-smallest)  REPO=$NANO_REPO; FILE=NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf
                     EXPECTED_BYTES=36251665792; EXPECTED_SHA=9c5a7cecf1d1e9fa289a086d7d9408991cb4bfe457b981a2d6983582dfe2d6cb ;;
     flash-best)     REPO=$FLASH_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf
                     EXPECTED_BYTES=243008308608; EXPECTED_SHA=2014790432c82d61df1ee5089be0dfc91ac8685097d6c4e8cdfa54726241b519 ;;
     flash-balanced) REPO=$FLASH_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf
                     EXPECTED_BYTES=158274979200; EXPECTED_SHA=83381daff64de58265787abe2f41cb5ce6aac0e5bd5daba342931fcb008ea470 ;;
+    flash-tq2)      REPO=$FLASH_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-TQ2-TQ2_5-layer.gguf
+                    EXPECTED_BYTES=143609595264; EXPECTED_SHA=95aef41ac83616e5e6bc51611539b3a4a114448b9f9ac4dbfef3e16db35a45c2 ;;
     flash-smallest) REPO=$FLASH_REPO; FILE=NemoChonk-Flash-422B-A24B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf
                     EXPECTED_BYTES=143609595264; EXPECTED_SHA=82751e3a9b1fb5b5f7520e633ebb6ec414adb2e40539d7017aecdfc0e2b7e5f6 ;;
     nano-steered)   REPO=; FILE=NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-xylolabs-s130.gguf

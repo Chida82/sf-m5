@@ -44,8 +44,9 @@
  *     records in the slab tail.
  * 19: DSpark drafter agreement, draft commands and proposal-check flags.
  * 20: VERIFY_COMMIT uses the command mailbox when negotiated.
- * 21: SPEC_RESTORE restores a speculative prefix with a status-only ACK. */
-#define DS4_TP_PROTOCOL_VERSION 21u
+ * 21: SPEC_RESTORE restores a speculative prefix with a status-only ACK.
+ * 22: A zero-width image references rows already in both ranks' live KV. */
+#define DS4_TP_PROTOCOL_VERSION 22u
 
 /* Leader -> worker command mailbox.  Command frames are written with RDMA
  * WRITE into a ring in the worker's slab and polled from host memory, so
@@ -2958,9 +2959,9 @@ int ds4_tp_send_sync_multimodal(ds4_tp *tp, uint64_t session_id,
         const uint64_t values = (uint64_t)images[i].embedding.token_count *
                                 tp->n_embd;
         if (values > UINT64_MAX / sizeof(float)) return 0;
-        const uint64_t data_bytes = values * sizeof(float);
+        const uint64_t data_bytes = images[i].embedding.data ? values * sizeof(float) : 0;
         const uint64_t add_bytes = sizeof(ds4_tp_vision_wire) + data_bytes;
-        if (!images[i].embedding.data || add_bytes > UINT32_MAX ||
+        if (add_bytes > UINT32_MAX ||
             bytes64 > UINT32_MAX - add_bytes)
             return 0;
         bytes64 += add_bytes;
@@ -2980,7 +2981,7 @@ int ds4_tp_send_sync_multimodal(ds4_tp *tp, uint64_t session_id,
         ds4_tp_vision_wire wire = {
             images[i].token_start,
             embedding->token_count,
-            tp->n_embd,
+            embedding->data ? tp->n_embd : 0,
             embedding->width,
             embedding->height,
             embedding->content_width,
@@ -2991,6 +2992,7 @@ int ds4_tp_send_sync_multimodal(ds4_tp *tp, uint64_t session_id,
                sizeof(wire.fingerprint));
         memcpy(p, &wire, sizeof(wire));
         p += sizeof(wire);
+        if (!embedding->data) continue;
         uint64_t data_bytes = (uint64_t)embedding->token_count *
                               tp->n_embd * sizeof(float);
         memcpy(p, embedding->data, (size_t)data_bytes);
@@ -3223,18 +3225,13 @@ static int tp_command_decode_multimodal(ds4_tp *tp,
         memcpy(&wire, payload + pos, sizeof(wire));
         pos += sizeof(wire);
         uint64_t values = (uint64_t)wire.token_count * wire.data_width;
-        if (wire.token_count == 0 || wire.data_width != tp->n_embd ||
+        if (wire.token_count == 0 || (wire.data_width && wire.data_width != tp->n_embd) ||
             wire.width == 0 ||
             values > SIZE_MAX / sizeof(float))
             goto malformed;
         uint64_t data_bytes = values * sizeof(float);
         if (data_bytes > (uint64_t)bytes - pos) goto malformed;
         images[i].token_start = wire.token_start;
-        images[i].embedding.data = malloc((size_t)data_bytes);
-        if (!images[i].embedding.data) {
-            tp_set_err(err, errlen, "tp: image embedding allocation failed");
-            goto allocation_failed;
-        }
         images[i].embedding.token_count = wire.token_count;
         images[i].embedding.width = wire.width;
         images[i].embedding.height = wire.height;
@@ -3242,8 +3239,15 @@ static int tp_command_decode_multimodal(ds4_tp *tp,
         images[i].embedding.content_height = wire.content_height;
         memcpy(images[i].embedding.fingerprint, wire.fingerprint,
                sizeof(wire.fingerprint));
-        memcpy(images[i].embedding.data, payload + pos, (size_t)data_bytes);
-        pos += data_bytes;
+        if (data_bytes) {
+            images[i].embedding.data = malloc((size_t)data_bytes);
+            if (!images[i].embedding.data) {
+                tp_set_err(err, errlen, "tp: image embedding allocation failed");
+                goto allocation_failed;
+            }
+            memcpy(images[i].embedding.data, payload + pos, (size_t)data_bytes);
+            pos += data_bytes;
+        }
     }
     if (pos != bytes) goto malformed;
     command->session_id = h.session_id;

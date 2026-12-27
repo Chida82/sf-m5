@@ -6,9 +6,9 @@ DwarfStar is not a general GGUF runner. Use the download targets below: other
 GGUFs may have unsupported tensor layouts, metadata, or quantization mixes.
 Run `./download.sh --help` for filenames and all available targets.
 
-Some downloads require the Hugging Face CLI; the script prints installation
-instructions when needed. Authentication is optional for public weights;
-your cached Hugging Face token or `HF_TOKEN` is used when present.
+Public downloads work without a token. If the script asks for `hf`, install it
+with `python3 -m pip install -U huggingface_hub hf_xet` and repeat the same
+command. The script uses `HF_TOKEN` or your cached Hugging Face login if present.
 
 ## Mistral 5
 
@@ -34,7 +34,7 @@ anything. For instance, on a 64 GB Mac I would run
 Only `nano-best` updates `mistral5.gguf`; run the others with `-m gguf/<file>`.
 
 Pick one GGUF from [Nano](https://huggingface.co/antirez/mistral-5-nano-gguf)
-or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). All seven
+or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). All nine
 include Q8_0 dense projections, MTP and the model's BF16 image encoder.
 Even `best` uses Q8_0 for the dense weights. It keeps both routed expert
 matrices in Mistral's original MXFP4.
@@ -44,15 +44,22 @@ matrices in Mistral's original MXFP4.
 | `nano-best` | 54.49 GiB | MXFP4 | MXFP4 |
 | `nano-balanced` | 45.66 GiB | MXFP4 | Q2_K |
 | `nano-compact` | 36.82 GiB | Q2_K | Q2_K |
+| `nano-tq2` | 33.76 GiB | TQ2 | TQ2_5 |
 | `nano-smallest` | 33.76 GiB | IQ2_XXS | Q2_K |
 | `flash-best` | 226.32 GiB | MXFP4 | MXFP4 |
 | `flash-balanced` | 147.41 GiB | Q2_K | Q2_K |
+| `flash-tq2` | 133.75 GiB | TQ2 | TQ2_5 |
 | `flash-smallest` | 133.75 GiB | IQ2_XXS | Q2_K |
+
+For the smallest size on either model pick `-tq2` with a current build of
+DwarfStar. It improved on the original `-smallest` file at the same size
+in our [quality tests](https://github.com/antirez/ds4/blob/main/gguf-tools/ds41-fit/README.md). We kept
+`-smallest` for older builds. Both files include the predictor and vision.
 
 Allow extra space for the context and working buffers. Even the smallest
 Flash needs SSD streaming on a single 128 GB machine. I would start with
 `flash-balanced` there. It saves 79 GiB over `best`. If you want
-to keep more experts in RAM, `smallest` saves another 14 GiB.
+to keep more experts in RAM, `flash-tq2` saves another 14 GiB.
 
 On Nano I would try `--mtp` first. The predictor is in the same file.
 On the [short code test](MISTRAL5.md#generating-text-with-nano) we got

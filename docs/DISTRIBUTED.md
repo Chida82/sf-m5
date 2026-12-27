@@ -80,7 +80,7 @@ because a retry works.
 
 The coordinator can be `sf-m5`, `sf-m5-server`, or `sf-m5-bench`;
 workers run `sf-m5`. For models with vision support, pass the same `--vision FILE`
-to both for image input.
+to both for image input. Use the same build on both machines.
 
 TP disk-cache restore currently rebuilds the exact saved token prefix on both
 ranks rather than restoring the coordinator alone. Expect prefill on restore.
