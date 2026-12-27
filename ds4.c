@@ -24293,14 +24293,21 @@ static bool ds4_streaming_plan_fits(ds4_engine *e, int ctx_size) {
     const char *test = getenv("DS4_METAL_TEST_WIRE_LIMIT_GIB");
     if (test) limit = strtoull(test, NULL, 10) << 30;
     else if (sysctlbyname("vm.global_user_wire_limit", &limit, &len, NULL, 0) != 0) return true;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS ||
-        !weights_streaming_non_routed_bytes(&e->weights, &weights)) return true;
-    const uint64_t wired = (uint64_t)vm.wire_count * vm_kernel_page_size, margin = 6ull << 30;
-    const uint64_t cache = ds4_engine_dynamic_expert_cache_bytes(e);
+    if (!weights_streaming_non_routed_bytes(&e->weights, &weights)) return true;
+    const uint64_t margin = 6ull << 30, cache = ds4_engine_dynamic_expert_cache_bytes(e);
     const uint64_t context = ds4_context_memory_estimate_with_prefill_mode(
             e->backend, ctx_size, e->prefill_chunk, true).total_bytes;
-    const uint64_t need = ds4_add_sat_u64(ds4_add_sat_u64(cache, weights + context), wired + margin);
-    if (need <= limit) return true;
+    uint64_t wired, need;
+    /* A model that has just stopped holds its memory for about a second more:
+     * wait for it, or switching from Nano to Flash would fail. */
+    for (int tenths = 0;; tenths++) {
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS) return true;
+        wired = (uint64_t)vm.wire_count * vm_kernel_page_size;
+        need = ds4_add_sat_u64(ds4_add_sat_u64(cache, weights + context), wired + margin);
+        if (need <= limit) return true;
+        if (tenths == 100 || need - wired > limit) break;
+        usleep(100000);
+    }
     fprintf(stderr, "ds4: not enough memory: %.2f GiB of experts + %.2f of other weights + %.2f of context"
             " + %.2f already wired on this Mac + %.0f of margin = %.2f GiB, over the %.2f GiB limit for wired"
             " memory. Lower --ssd-streaming-cache-experts (at most %.0fGB now) or --ctx, or close what holds"
