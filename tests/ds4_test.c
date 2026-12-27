@@ -140,31 +140,29 @@ static void test_close_engine(bool quality) {
     *slot = NULL;
 }
 
-/* Qwen3.8: an imported prefix closes each turn exactly once.  The chat
- * renderer already ends a Qwen turn with <|im_end|>, which is also the EOS. */
-static void test_prompt_prefix_qwen_turn_close(void) {
+/* An imported prefix closes each assistant turn exactly once: the chat
+ * renderer already ends a Mistral 5 turn with its EOS. */
+static void test_prompt_prefix_mistral5_turn_close(void) {
     ds4_engine *engine = test_get_engine(false);
     if (!engine) return;
-    if (!false) {
-        puts("prompt-prefix-qwen: Qwen model required, skipped");
-        return;
-    }
-    char user[] = "What is 2+3?";
-    char assistant[] = "2 + 3 equals 5.";
     ds4_prompt_prefix_turn turns[] = {
-        {DS4_PROMPT_PREFIX_USER, user},
-        {DS4_PROMPT_PREFIX_ASSISTANT, assistant},
+        {DS4_PROMPT_PREFIX_USER, "What is 2+3?"},
+        {DS4_PROMPT_PREFIX_ASSISTANT, "5"},
+        {DS4_PROMPT_PREFIX_USER, "And 3+4?"},
+        {DS4_PROMPT_PREFIX_ASSISTANT, "7"},
     };
-    ds4_prompt_prefix prefix = {turns, 2};
+    ds4_prompt_prefix prefix = {turns, 4};
     ds4_tokens tokens = {0};
     ds4_prompt_prefix_append(engine, &tokens, &prefix);
     const int eos = ds4_token_eos(engine);
     int closes = 0;
     for (int i = 0; i < tokens.len; i++) {
-        if (tokens.v[i] == eos) closes++;
+        if (tokens.v[i] != eos) continue;
+        TEST_ASSERT(i > 0 && tokens.v[i - 1] != eos);
+        closes++;
     }
     TEST_ASSERT(closes == 2);
-    TEST_ASSERT(tokens.len > 0 && tokens.v[tokens.len - 1] != eos);
+    TEST_ASSERT(tokens.len > 0 && tokens.v[tokens.len - 1] == eos);
     ds4_tokens_free(&tokens);
 }
 
@@ -7863,7 +7861,7 @@ static const ds4_test_entry test_entries[] = {
     {"--mistral5-pair-rewind", "mistral5-pair-rewind", "keep the first token of an accepted Mistral 5 GPU pair", test_mistral5_pair_rewind},
     {"--kvstore-ram-tier", "kvstore-ram-tier", "KV checkpoints: one write per file, and files only for reused ones with a RAM tier", test_kvstore_ram_tier},
     {"--mistral5-kv-growth", "mistral5-kv-growth", "attention caches grow past 8192 rows without changing a logit", test_mistral5_kv_growth},
-    {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
+    {"--prompt-prefix-mistral5", "prompt-prefix-mistral5", "Mistral 5 prefix import closes each turn once", test_prompt_prefix_mistral5_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
     {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},
     {"--tool-call-quality", "tool-call-quality", "model tool call and post-result stop regression", test_tool_call_quality},
