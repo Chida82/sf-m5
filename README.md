@@ -274,6 +274,17 @@ Images go through the encoder built into the GGUF:
 
 `--vision FILE` overrides the built-in encoder.
 
+Reading an image takes the same time on Nano and Flash, before the model starts
+on the prompt (M5 Max):
+
+| Image | Tokens | Time |
+|---|---:|---:|
+| 800x600 | 609 | 1.3 s |
+| 1600x1000 | 1,870 | 7 s |
+| 2000x1500 | 2,255 | 10.5 s |
+
+On the server, a chat that is answering waits while another one's image is read.
+
 ## Directional steering
 
 The steering options (`--dir-steering-file`, `--dir-steering-ffn`,

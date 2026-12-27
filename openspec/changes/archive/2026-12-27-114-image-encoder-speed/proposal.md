@@ -32,17 +32,33 @@ Where the 25.2 s go, for the 7,480 patches of a 1600x1000 image:
 2. **CPU matrix products.** `m5_vis_mm_mt` unpacks the matrix once, then works on
    blocks of eight tokens on every core. The dot product stays the same function.
 
-## Measured (scratch copy, Flash, 2026-12-26)
+## Measured (M5 Max, 2026-12-27)
 
-| Image | Today | This change |
+| Image | Before | This change |
 |---|---:|---:|
-| 800x600 | 4.2 s | 1.9 s |
-| 1600x1000 | 25.2 s | 7.5 s |
+| Flash, 800x600 | 3.7-4.1 s | 1.3 s |
+| Flash, 1600x1000 | 25.7 s | 7.3 s |
+| Flash, 2000x1500 | 36.7 s | 10.5 s |
+| Nano, 800x600 | 2.9 s | 1.1 s |
+| Nano, 1600x1000 | 23.6 s | 6.9 s |
 
-For 1600x1000, attention goes from 17.2 to 4.0 s, merging and projector from 5.3
-to 0.9. **The embeddings are identical to today's, bit for bit** (compared by
-hash) on both images, so the rule that output does not change holds, with no new
-exception. Nano was not run.
+Small images gain too: 448x896 goes from 2.9 to 1.0 s. **The embeddings are
+identical to those of `main`, bit for bit** (compared by hash), on every image and
+on both models, so the rule that output does not change holds, with no new
+exception.
+
+## Found on the way
+
+**An image sent while another chat was answering made one of the two fail**, on
+`main` too: `Mistral 5 GPU decode failed`, or an error 400 for the image. The
+image is encoded by the client's thread under `inference_mu`, but the decode with
+MTP did not take that lock. It does now, in its own commit. The chat waits while
+the image is read, then goes on with the same text. Upstream `859d538` has the
+same code (read, not run).
+
+**`--batched-session 2` fails with any two chats** (`metal batched decode
+failed`), here and on upstream `859d538`. The service does not use it. Not
+touched.
 
 ## Not here
 

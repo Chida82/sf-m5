@@ -416,6 +416,36 @@ static void test_m5_read_ahead(void) {
     puts("m5 decode read-ahead: ok");
 }
 #endif
+/* The image encoder's threaded product must give the bits of the reference. */
+static void test_m5_vis_mm(void) {
+    enum { IN = 96, OUT = 70, TOK = 9 };
+    static const uint32_t types[] = {DS4_TENSOR_BF16, DS4_TENSOR_F32, DS4_TENSOR_Q8_0};
+    static const uint32_t tokens[] = {1, 7, 8, TOK};
+    static float w[OUT * IN], x[TOK * IN], want[OUT], got[(TOK + 1) * OUT];
+    uint32_t seed = 7;
+    for (int i = 0; i < TOK * IN; i++) x[i] = (float)(seed = seed * 1664525u + 1013904223u) / 1e9f - 2.0f;
+    for (int t = 0; t < 3; t++) {
+        for (int i = 0; i < OUT * IN; i++) w[i] = (float)(seed = seed * 1664525u + 1013904223u) / 1e9f - 2.0f;
+        uint8_t *b = (uint8_t *)w;
+        if (types[t] == DS4_TENSOR_BF16)
+            for (int i = 0; i < OUT * IN; i++) memmove(b + 2 * i, b + 4 * i + 2, 2);
+        if (types[t] == DS4_TENSOR_Q8_0)
+            for (int i = 0; i < OUT * IN / 32; i++) memcpy(b + 34 * i, &(uint16_t){(uint16_t)(0x3000 + i)}, 2);
+        const ds4_model m = {.map = b, .size = sizeof(w)};
+        const ds4_tensor a = {.type = types[t], .ndim = 2, .dim = {IN, OUT}};
+        for (int c = 0; c < 4; c++) {
+            for (int i = 0; i < (TOK + 1) * OUT; i++) got[i] = 42.0f;
+            m5_vis_mm_mt(&m, &a, x, got, tokens[c]);
+            for (uint32_t i = 0; i < tokens[c]; i++) {
+                qwen4_ref_matvec(&m, &a, x + i * IN, want);
+                assert(memcmp(want, got + i * OUT, sizeof(want)) == 0);
+            }
+            for (int i = 0; i < OUT; i++) assert(got[tokens[c] * OUT + i] == 42.0f);
+        }
+    }
+    puts("m5 vision matrix product: ok");
+}
+
 int main(void) {
     /* sf-ablate(tests): the DeepSeek KV snapshot, GPT-2/Qwen tokenizer, GLM, DSpark
      * and Qwen sampling cases tested other models; the generic ones stay. */
@@ -423,6 +453,7 @@ int main(void) {
     test_vision_fingerprint_prefix();
     test_rewind();
     test_m5_mtp_rewind();
+    test_m5_vis_mm();
 #ifndef DS4_NO_GPU
     test_m5_greedy_scores();
     test_m5_read_ahead();

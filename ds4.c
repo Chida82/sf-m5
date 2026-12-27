@@ -28060,6 +28060,13 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
     }
 }
 
+/* One copy for every caller: two inlined copies may round differently. */
+static __attribute__((noinline)) float qwen4_ref_dot(const float *row, const float *x, uint64_t n) {
+    double acc = 0.0;
+    for (uint64_t i = 0; i < n; i++) acc += (double)row[i] * x[i];
+    return (float)acc;
+}
+
 static void qwen4_ref_matvec_rows(
         const ds4_model *m, const ds4_tensor *w, uint64_t row0, uint64_t n_rows,
         const float *x, float *out) {
@@ -28067,9 +28074,7 @@ static void qwen4_ref_matvec_rows(
     float *row = xmalloc(n * sizeof(float));
     for (uint64_t r = 0; r < n_rows; r++) {
         qwen4_ref_row(m, w, row0 + r, row);
-        double acc = 0.0;
-        for (uint64_t i = 0; i < n; i++) acc += (double)row[i] * x[i];
-        out[r] = (float)acc;
+        out[r] = qwen4_ref_dot(row, x, n);
     }
     free(row);
 }
@@ -28712,46 +28717,52 @@ static void mistral5_vision_weights_bind(ds4_mistral5_vision_weights *vw, const 
 typedef struct {
     const ds4_model  *vm;
     const ds4_tensor *w;
+    float            *rows;     /* w unpacked to F32 */
     const float      *x;
     float            *y;
-    uint32_t          n_tok;
-    uint32_t          in_dim;
-    uint32_t          out_dim;
-    uint32_t          tid;
-    uint32_t          n_threads;
+    uint32_t          n_tok, in_dim, out_dim;
+    uint32_t          next;     /* first row or token nobody has claimed */
+    bool              unpack;
 } m5_vis_mm_task;
 
 static void *m5_vis_mm_worker(void *arg) {
-    m5_vis_mm_task *t = (m5_vis_mm_task *)arg;
-    for (uint32_t i = t->tid; i < t->n_tok; i += t->n_threads) {
-        qwen4_ref_matvec(t->vm, t->w, t->x + (size_t)i * t->in_dim, t->y + (size_t)i * t->out_dim);
+    m5_vis_mm_task *t = arg;
+    uint32_t a;
+    if (t->unpack) {
+        while ((a = __atomic_fetch_add(&t->next, 32u, __ATOMIC_RELAXED)) < t->out_dim)
+            for (uint32_t r = a; r < t->out_dim && r < a + 32u; r++)
+                qwen4_ref_row(t->vm, t->w, r, t->rows + (size_t)r * t->in_dim);
+        return NULL;
     }
+    /* Eight tokens share each matrix row while it is in the cache. */
+    while ((a = __atomic_fetch_add(&t->next, 8u, __ATOMIC_RELAXED)) < t->n_tok)
+        for (uint32_t r = 0; r < t->out_dim; r++)
+            for (uint32_t i = a; i < t->n_tok && i < a + 8u; i++)
+                t->y[(size_t)i * t->out_dim + r] = qwen4_ref_dot(
+                    t->rows + (size_t)r * t->in_dim, t->x + (size_t)i * t->in_dim, t->in_dim);
     return NULL;
 }
 
+/* qwen4_ref_matvec for every token, on every core, unpacking the matrix once. */
 static void m5_vis_mm_mt(const ds4_model *vm, const ds4_tensor *w,
                          const float *x, float *y, uint32_t n_tok) {
-    const uint32_t in_dim = (uint32_t)w->dim[0];
-    const uint32_t out_dim = (uint32_t)(w->ndim >= 2 ? w->dim[1] : 1u);
-    uint32_t nt = 8u;
-    if (n_tok < nt) nt = n_tok;
-    if (nt <= 1u) {
-        for (uint32_t i = 0; i < n_tok; i++) {
-            qwen4_ref_matvec(vm, w, x + (size_t)i * in_dim, y + (size_t)i * out_dim);
-        }
-        return;
+    m5_vis_mm_task t = {
+        .vm = vm, .w = w, .x = x, .y = y, .n_tok = n_tok,
+        .in_dim = (uint32_t)w->dim[0], .out_dim = (uint32_t)(w->ndim >= 2 ? w->dim[1] : 1u),
+    };
+    t.rows = xmalloc((size_t)t.in_dim * t.out_dim * sizeof(float));
+    const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    pthread_t th[31];
+    for (int pass = 0; pass < 2; pass++) {
+        t.unpack = pass == 0;
+        t.next = 0;
+        long started = 0;
+        while (started < 31 && started < cores - 1 &&
+               pthread_create(&th[started], NULL, m5_vis_mm_worker, &t) == 0) started++;
+        m5_vis_mm_worker(&t);
+        while (started > 0) pthread_join(th[--started], NULL);
     }
-    pthread_t th[16];
-    m5_vis_mm_task tasks[16];
-    if (nt > 16u) nt = 16u;
-    for (uint32_t k = 0; k < nt; k++) {
-        tasks[k].vm = vm; tasks[k].w = w; tasks[k].x = x; tasks[k].y = y;
-        tasks[k].n_tok = n_tok; tasks[k].in_dim = in_dim; tasks[k].out_dim = out_dim;
-        tasks[k].tid = k; tasks[k].n_threads = nt;
-        if (k > 0) pthread_create(&th[k], NULL, m5_vis_mm_worker, &tasks[k]);
-    }
-    m5_vis_mm_worker(&tasks[0]);
-    for (uint32_t k = 1; k < nt; k++) pthread_join(th[k], NULL);
+    free(t.rows);
 }
 
 static inline float m5_vis_gelu(float x, bool tanh_approx) {

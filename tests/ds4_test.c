@@ -5753,6 +5753,53 @@ static void test_metal_m5_attn_quad_exact(void) {
         ds4_gpu_tensor_free(out2); ds4_gpu_tensor_free(q2); ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(q);
     }
 }
+
+/* The image encoder has one attention kernel per range of image sizes, and all
+ * must give the same bits. Extra patches whose keys weigh exp(-huge) = 0 change
+ * the kernel and not the result, so a short image checks a longer one. */
+static void test_metal_m5_vision_attention_exact(void) {
+    enum { H = 16, HD = 128, D = H * HD, GUARD = 1024 };
+    static const uint32_t cases[][2] = {{255, 256}, {255, 257}, {255, 258}, {255, 259},
+                                        {2047, 2048}, {2047, 2049}, {2047, 2055}, {2047, 2063}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+        const uint32_t few = cases[c][0], rows = cases[c][1];
+        const uint64_t n = (uint64_t)rows * D;
+        ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(n * sizeof(float)), *k = ds4_gpu_tensor_alloc(n * sizeof(float));
+        ds4_gpu_tensor *v = ds4_gpu_tensor_alloc(n * sizeof(float));
+        ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((n + GUARD) * sizeof(float));
+        ds4_gpu_tensor *cosine = ds4_gpu_tensor_alloc((uint64_t)rows * 64 * sizeof(float));
+        ds4_gpu_tensor *sine = ds4_gpu_tensor_alloc((uint64_t)rows * 64 * sizeof(float));
+        float *want = malloc((uint64_t)few * D * sizeof(float));
+        const bool ready = q && k && v && out && cosine && sine && want;
+        TEST_ASSERT(ready);
+        for (int pass = 0; ready && pass < 2; pass++) {
+            const uint32_t used = pass ? rows : few;
+            float *fq = ds4_gpu_tensor_contents(q), *fk = ds4_gpu_tensor_contents(k), *fv = ds4_gpu_tensor_contents(v);
+            float *fo = ds4_gpu_tensor_contents(out), *fc = ds4_gpu_tensor_contents(cosine);
+            uint32_t seed = 11 + (uint32_t)c;
+            #define M5_RAND() (seed = seed * 1664525u + 1013904223u, (float)(seed >> 8) / 8388608.0f - 1.0f)
+            for (uint64_t i = 0; i < n; i++) { fq[i] = M5_RAND(); fk[i] = 2.0f * M5_RAND(); fv[i] = M5_RAND(); }
+            #undef M5_RAND
+            /* Every query has a one in front; only the extra keys answer it. */
+            for (uint64_t i = 0; i < n; i += HD) { fq[i] = 1.0f; fk[i] = i < (uint64_t)few * D ? 0.0f : -1e6f; }
+            for (uint32_t i = 0; i < rows * 64; i++) fc[i] = 1.0f;
+            memset(ds4_gpu_tensor_contents(sine), 0, (uint64_t)rows * 64 * sizeof(float));
+            for (uint64_t i = 0; i < n + GUARD; i++) fo[i] = 42.0f;
+            TEST_ASSERT(ds4_gpu_m5_vision_attention_tensor(out, q, k, v, cosine, sine, used, H));
+            TEST_ASSERT(ds4_gpu_synchronize());
+            uint32_t bad = 0;
+            for (uint64_t i = (uint64_t)used * D; i < n + GUARD; i++) bad += fo[i] != 42.0f;
+            if (!pass) memcpy(want, fo, (uint64_t)few * D * sizeof(float));
+            for (uint32_t i = 0; i < few; i++) bad += memcmp(want + (uint64_t)i * D, fo + (uint64_t)i * D, D * sizeof(float)) != 0;
+            bad += want[0] == 42.0f;
+            if (bad) fprintf(stderr, "ds4-test: M5 vision attention patches=%u differs from %u in %u places\n", used, few, bad);
+            TEST_ASSERT(bad == 0);
+        }
+        free(want);
+        ds4_gpu_tensor_free(sine); ds4_gpu_tensor_free(cosine); ds4_gpu_tensor_free(out);
+        ds4_gpu_tensor_free(v); ds4_gpu_tensor_free(k); ds4_gpu_tensor_free(q);
+    }
+}
 #endif
 
 #if defined(__APPLE__)
@@ -5806,6 +5853,7 @@ static void test_metal_bf16_matmul_wide_activations(void) {
 
 static void test_metal_kernel_group(void) {
     test_metal_m5_attn_quad_exact();
+    test_metal_m5_vision_attention_exact();
     test_metal_m5_dsa_exact();
     test_metal_f32_token_tile_matvec_exact();
     test_metal_f16_matvec_fast_nr0_4();
