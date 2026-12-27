@@ -21,6 +21,7 @@ Every run needs the GPU and the SSD free of other work.
 - [x] 3.1 Repeat the table of pauses, three requests for each, with the options of the service; verify every pause under 120 seconds stays within 10% of no pause, and longer ones lose under 2 seconds
 - [x] 3.2 Record the peak of locked memory at `--ctx 131072` with the context full and an image; verify it is at least 6 GiB under `vm.global_user_wire_limit`
 - [ ] 3.3 Open and use a few ordinary apps during and right after an answer; verify nothing is swapped out
+      *Not done with real apps. Stand-in, 2026-12-27: a program that holds 10 GB of random data and touches it every second, during two answers of the `m5-flash` service with 70 GB of experts. No page swapped out; 18 tokens/s instead of 20-21.*
 - [x] 3.4 Repeat the pauses on Nano; verify nothing changes
 
 ## 4. Land

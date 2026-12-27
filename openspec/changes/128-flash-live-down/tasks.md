@@ -32,6 +32,7 @@ Every run needs the GPU and the SSD free of other work.
 
 - [x] 4.1 Run `make test`, `make test-mistral5`, `make test-metal-ssd-experts` and `make test-metal-ssd-reuse`; verify the output names the tests that ran
       *51 PASS and one SKIP (NumPy) in `test-mistral5`.*
-- [ ] 4.2 Run the parity oracle once at the end of this round, not here (owner's rule: few long parity runs)
+- [x] 4.2 Run the parity oracle once at the end of this round, not here (owner's rule: few long parity runs)
+      *2026-12-27, `4c2f72c` against upstream `859d538`, `flash-best` with the live-expert file, `--ssd-streaming` alone: 10 prompts of 10 identical, +18 to +39% (upstream 11.3-14.8 tokens/s, here 13.8-19.4).*
 - [x] 4.3 Update the README, `docs/SSD_STREAMING.md` and the comments of `sfctl/sf-m5.conf`; do not update the installed service (owner, 2026-12-27: only when this round of analysis is over)
 - [x] 4.4 Delete the file of `118`, 11.5 GB, once nothing uses it
