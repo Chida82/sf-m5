@@ -31736,6 +31736,12 @@ static bool m5_graph_mtp_prime(ds4_m5_gpu_graph *g, const ds4_model *m, const ds
     if (ok) g->mtp_pos += n;
     return ok;
 }
+#else
+int ds4_engine_write_live_experts(ds4_engine *e) {
+    (void)e;
+    fprintf(stderr, "ds4: only the Metal build writes the live-expert file\n");
+    return 1;
+}
 #endif
 
 static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prompt,
