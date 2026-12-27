@@ -43736,6 +43736,7 @@ enum {
     M5_K_MOE_DOWN_ACCUM,
     M5_K_MOE_UP_MXFP4_R4,
     M5_K_MOE_UP_PAGED,
+    M5_K_MOE_DOWN_PAGED,
     M5_K_EXPERT_MM_PAGED,
     M5_K_MOE_DOWN_MXFP4_R4,
     M5_K_MOE_UP_MXFP4,
@@ -43786,6 +43787,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_experts_down_accum",
     "kernel_m5_moe_up_sqrelu_mxfp4_r4",
     "kernel_m5_moe_up_paged",
+    "kernel_m5_moe_down_paged",
     "kernel_m5_expert_mm_paged",
     "kernel_m5_moe_down_accum_mxfp4_r4",
     "kernel_m5_moe_up_sqrelu_mxfp4",
@@ -44471,44 +44473,81 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
                        MTLSizeMake((latent_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
 }
 
-/* The up products from a paged cache, MXFP4 only: one list per expert as
- * ds4_gpu_m5_expert_mm_tensor(), or one route at a time if lists is NULL. */
+/* The products from a paged cache, MXFP4 only. The up rows of an expert that is
+ * not whole come out one after the other, as its packed down matrix wants them. */
 int ds4_gpu_m5_up_paged_tensor(
-        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
-        const ds4_gpu_tensor *pool, const ds4_gpu_tensor *table, const ds4_gpu_tensor *orders,
-        uint32_t ne, uint32_t tokens, uint32_t top_k, uint32_t cols, uint32_t rows, float clamp) {
-    const uint32_t stride = qwen4_expert_row_bytes(DS4_METAL_TENSOR_MXFP4, cols);
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *pool, const ds4_gpu_tensor *table,
+        uint32_t tokens, uint32_t top_k, uint32_t latent_dim, uint32_t ff_exp, float clamp) {
+    const uint64_t row = qwen4_expert_row_bytes(DS4_METAL_TENSOR_MXFP4, latent_dim);
     const uint64_t pairs = (uint64_t)tokens * top_k;
-    qwen4_bind b[8];
-    int n = 0;
-    if (!stride || !pairs || cols % 32 || rows % 32 ||
-        !qwen4_bind_tensor(&b[n++], x, (uint64_t)tokens * cols * 4, "m5 paged input") ||
-        (lists && (!qwen4_bind_tensor(&b[n++], lists, (uint64_t)ne * tokens * 4, "m5 paged lists") ||
-                   !qwen4_bind_tensor(&b[n++], counts, (uint64_t)ne * 4, "m5 paged counts"))) ||
-        !qwen4_bind_tensor(&b[n++], ids, pairs * 4, "m5 paged ids") ||
-        !qwen4_bind_tensor(&b[n++], pool, 1, "m5 paged pool") ||
-        !qwen4_bind_tensor(&b[n++], out, pairs * rows * 4, "m5 paged output") ||
-        !qwen4_bind_tensor(&b[n++], table, 1, "m5 paged table") ||
-        !qwen4_bind_tensor(&b[n++], orders, 1, "m5 paged orders")) return 0;
-    if (lists) {
-        const uint32_t split = (tokens + 127u) / 128u, tiles = split > 8u ? split : 8u;
-        struct {
-            uint32_t tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
-            float clamp;
-        } args = {tokens, top_k, cols, rows, DS4_METAL_TENSOR_MXFP4, stride, true, true, tiles, clamp};
-        return m5_dispatch(M5_K_EXPERT_MM_PAGED, &args, sizeof(args), b, n,
-                           MTLSizeMake((rows + 127u) / 128u, ne, tiles), MTLSizeMake(128, 1, 1));
-    }
     struct {
         uint32_t n_tokens, top_k, latent_dim, ff_exp, weight_type;
         uint32_t pad0;
         uint64_t row_bytes, exp_bytes;
         float clamp_scale;
         uint32_t pad1;
-    } args = {tokens, top_k, cols, rows, DS4_METAL_TENSOR_MXFP4, 0, stride, (uint64_t)rows * stride, clamp, 0};
-    return m5_dispatch(M5_K_MOE_UP_PAGED, &args, sizeof(args), b, n,
-                       MTLSizeMake((rows + 15u) / 16u, top_k, tokens), MTLSizeMake(32, 4, 1));
+    } args = {tokens, top_k, latent_dim, ff_exp, DS4_METAL_TENSOR_MXFP4, 0, row, ff_exp * row, clamp, 0};
+    qwen4_bind b[5];
+    if (!row || !pairs || ff_exp % 256 ||
+        !qwen4_bind_tensor(&b[0], latent, (uint64_t)tokens * latent_dim * 4, "m5 paged latent") ||
+        !qwen4_bind_tensor(&b[1], ids, pairs * 4, "m5 paged ids") ||
+        !qwen4_bind_tensor(&b[2], pool, 1, "m5 paged pool") ||
+        !qwen4_bind_tensor(&b[3], h_out, pairs * ff_exp * 4, "m5 paged h_out") ||
+        !qwen4_bind_tensor(&b[4], table, 1, "m5 paged table")) return 0;
+    return m5_dispatch(M5_K_MOE_UP_PAGED, &args, sizeof(args), b, 5,
+                       MTLSizeMake(ff_exp / 16u, top_k, tokens), MTLSizeMake(32, 4, 1));
+}
+
+int ds4_gpu_m5_down_paged_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *h, const ds4_gpu_tensor *ids, const ds4_gpu_tensor *top_w,
+        const ds4_gpu_tensor *pool, const ds4_gpu_tensor *table, const ds4_gpu_tensor *groups,
+        uint32_t tokens, uint32_t top_k, uint32_t ff_exp, uint32_t latent_dim) {
+    const uint64_t row = qwen4_expert_row_bytes(DS4_METAL_TENSOR_MXFP4, ff_exp);
+    const uint64_t pairs = (uint64_t)tokens * top_k;
+    struct {
+        uint32_t n_tokens, top_k, ff_exp, latent_dim, weight_type;
+        uint32_t pad0;
+        uint64_t row_bytes, exp_bytes;
+    } args = {tokens, top_k, ff_exp, latent_dim, DS4_METAL_TENSOR_MXFP4, 0, row, latent_dim * row};
+    qwen4_bind b[7];
+    if (!row || !pairs || top_k > 16u || latent_dim % 256 ||
+        !qwen4_bind_tensor(&b[0], h, pairs * ff_exp * 4, "m5 paged h") ||
+        !qwen4_bind_tensor(&b[1], ids, pairs * 4, "m5 paged ids") ||
+        !qwen4_bind_tensor(&b[2], top_w, pairs * 4, "m5 paged top_w") ||
+        !qwen4_bind_tensor(&b[3], pool, 1, "m5 paged pool") ||
+        !qwen4_bind_tensor(&b[4], out, (uint64_t)tokens * latent_dim * 4, "m5 paged out") ||
+        !qwen4_bind_tensor(&b[5], table, 1, "m5 paged table") ||
+        !qwen4_bind_tensor(&b[6], groups, 1, "m5 paged groups")) return 0;
+    return m5_dispatch(M5_K_MOE_DOWN_PAGED, &args, sizeof(args), b, 7,
+                       MTLSizeMake(latent_dim / 4u, tokens, 1), MTLSizeMake(32, top_k, 1));
+}
+
+/* ds4_gpu_m5_expert_mm_tensor() for a paged cache */
+int ds4_gpu_m5_expert_mm_paged_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *pool, const ds4_gpu_tensor *table, const ds4_gpu_tensor *groups,
+        uint32_t ne, uint32_t tokens, uint32_t top_k, uint32_t cols, uint32_t rows, bool up, float clamp) {
+    const uint32_t stride = qwen4_expert_row_bytes(DS4_METAL_TENSOR_MXFP4, cols);
+    const uint64_t pairs = (uint64_t)tokens * top_k;
+    const uint32_t split = (tokens + 127u) / 128u, tiles = split > 8u ? split : 8u;
+    struct {
+        uint32_t tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
+        float clamp;
+    } args = {tokens, top_k, cols, rows, DS4_METAL_TENSOR_MXFP4, stride, up, true, tiles, clamp};
+    qwen4_bind b[8];
+    if (!stride || !pairs || !ne || cols % 32 || rows % 256 ||
+        !qwen4_bind_tensor(&b[0], x, (up ? tokens : pairs) * cols * 4, "m5 paged input") ||
+        !qwen4_bind_tensor(&b[1], lists, (uint64_t)ne * tokens * 4, "m5 paged lists") ||
+        !qwen4_bind_tensor(&b[2], counts, (uint64_t)ne * 4, "m5 paged counts") ||
+        !qwen4_bind_tensor(&b[3], ids, pairs * 4, "m5 paged ids") ||
+        !qwen4_bind_tensor(&b[4], pool, 1, "m5 paged pool") ||
+        !qwen4_bind_tensor(&b[5], out, pairs * rows * 4, "m5 paged output") ||
+        !qwen4_bind_tensor(&b[6], table, 1, "m5 paged table") ||
+        !qwen4_bind_tensor(&b[7], groups, 1, "m5 paged groups")) return 0;
+    return m5_dispatch(M5_K_EXPERT_MM_PAGED, &args, sizeof(args), b, 8,
+                       MTLSizeMake((rows + 127u) / 128u, ne, tiles), MTLSizeMake(128, 1, 1));
 }
 
 int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(

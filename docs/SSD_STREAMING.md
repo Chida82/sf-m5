@@ -47,24 +47,28 @@ More cache helps only while the rest of the working set still fits.
 
 ## Live-expert file for Flash
 
-In Flash, one expert in four has at least a quarter of its `up` rows multiplied
-by zero later on. This copies the other rows of those experts to a file, once:
+In Flash, one expert in four has at least a quarter of the columns of its `down`
+matrix filled with zeros, so the `up` rows that feed them do not matter either.
+This copies the rest of those experts to a file, once:
 
 ```sh
 ./sf-m5 -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf --write-live-experts
 ```
 
-It takes about a minute and 11.5 GB in `~/.sf/m5/models`, and compares every row
+It takes a few minutes and 24 GB in `~/.sf/m5/models`, and compares every weight
 with the GGUF. From then on `--ssd-streaming` uses it by itself: the startup
-report says `live rows only`. The useless rows are neither read, nor kept, nor
-computed, so the same 70 GB hold 6,881 experts instead of 6,425. Answers are 7 to
-10% faster, and the output is the same bit for bit.
+report says `live weights only`. The useless weights are neither read, nor kept,
+nor computed, so the same 70 GB hold 7,378 experts instead of 6,425. Answers are
+about 18% faster, and the output is the same bit for bit.
+
+A file made before `128` has another name, holds only `up` rows and is not used
+any more: make the new one, then delete it.
 
 The file belongs to the weights it was made from: another GGUF ignores it and
 needs its own. A truncated file, or one with a damaged index, is ignored with a
-message; rows damaged later on the disk are not detected, as in a GGUF. Deleting
+message; weights damaged later on the disk are not detected, as in a GGUF. Deleting
 it is always safe. `DS4_M5_LIVE=0` ignores it for one run. Below 2,048 experts of
-cache it is not used. Nano has too few of these rows.
+cache it is not used. Nano has too few of these weights.
 
 ## Pauses between answers
 

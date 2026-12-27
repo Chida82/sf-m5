@@ -416,11 +416,11 @@ static void test_m5_read_ahead(void) {
     puts("m5 decode read-ahead: ok");
 }
 
-/* A cache that keeps only the live up rows, in pages, against a plain cache with
+/* A cache that keeps only the live weights, in pages, against a plain cache with
  * every expert in RAM: same bits for one row, two rows and a prompt, while the
  * experts take each other's pages, and after a read that fails. */
 static void test_m5_paged_cache(void) {
-    enum { NE = 16, K = 4, T = 32, LD = 256, FE = 2 * M5_UP_PAGE, ROW = LD / 32 * 17, BANK = FE * ROW, SLOTS = 12, PAGES = 15 };
+    enum { NE = 16, K = 4, T = 32, LD = 256, FE = 2048, ROW = LD / 32 * 17, BANK = FE * ROW, SLOTS = 12, PAGES = 100 };
     assert(BANK == LD * (FE / 32 * 17));
     const ds4_shape saved = g_ds4_shape;
     const ds4_mistral5_cfg cfg = g_ds4_m5;
@@ -453,8 +453,8 @@ static void test_m5_paged_cache(void) {
         g[j] = (ds4_m5_gpu_graph){.ssd_streaming = true, .ssd_direct_ptr = true, .ssd_direct_fd = -1, .live_fd = -1,
             .ssd_fd = fileno(f), .ssd_n_slots = slots, .ssd_up_exp_bytes = BANK, .ssd_dn_exp_bytes = BANK,
             .ssd_lru_head = -1, .ssd_lru_tail = -1};
-        g[j].ssd_up_pool = ds4_gpu_tensor_alloc(j ? PAGES * (BANK / 2) : NE * BANK);
-        g[j].ssd_dn_pool = ds4_gpu_tensor_alloc(slots * BANK);
+        g[j].ssd_up_pool = ds4_gpu_tensor_alloc(j ? PAGES * (BANK / M5_PAGES) : NE * BANK);
+        if (!j) g[j].ssd_dn_pool = ds4_gpu_tensor_alloc(NE * BANK);
         g[j].ssd_slots_gpu = ds4_gpu_tensor_alloc(T * K * 4);
         g[j].top_idx = ds4_gpu_tensor_alloc(T * K * 4);
         g[j].top_w = m5_alloc_f32(T * K);
@@ -480,26 +480,32 @@ static void test_m5_paged_cache(void) {
     p->live_fd = dup(fileno(live));
     p->live_index = xmalloc(NE * sizeof(int32_t));
     p->live_entry = xcalloc(NE / 4, sizeof(*p->live_entry));
-    p->live_order = ds4_gpu_tensor_alloc(NE / 4 * FE * sizeof(uint16_t));
-    p->ssd_up_table = ds4_gpu_tensor_alloc(SLOTS * sizeof(m5_up_slot));
+    p->live_group = ds4_gpu_tensor_alloc(NE / 4 * (FE / 8) * sizeof(uint32_t));
+    p->ssd_table = ds4_gpu_tensor_alloc(SLOTS * sizeof(m5_slot));
     p->ssd_slot_pages = xcalloc(SLOTS, 1);
     p->ssd_free_page = xmalloc(PAGES * sizeof(uint32_t));
     p->ssd_n_pages = p->ssd_n_free_pages = PAGES;
     for (int i = 0; i < PAGES; i++) p->ssd_free_page[i] = i * 7 % PAGES; /* scattered */
     uint64_t at = 0;
+    uint16_t order[FE];
+    uint8_t *packed = xmalloc(BANK);
     for (int e = 0; e < NE; e++) {
         p->live_index[e] = e % 4 ? -1 : e / 4;
         if (e % 4) continue;
-        uint16_t *order = (uint16_t *)ds4_gpu_tensor_contents(p->live_order) + e / 4 * FE;
-        const uint32_t n = m5_live_order(disk + (NE + e) * BANK, LD, FE, order);
+        const uint8_t *weights = disk + (NE + e) * BANK;
+        const uint32_t n = m5_live_groups(weights, LD, FE, (uint32_t *)ds4_gpu_tensor_contents(p->live_group) + e / 4 * (FE / 8), order);
         assert(e == 12 ? n == 0 : n > FE * (95u - dead[e / 4]) / 100 && n < FE * (105u - dead[e / 4]) / 100);
-        p->live_entry[e / 4] = (m5_live_entry){.key = e, .live = n, .offset = at};
-        for (uint32_t r = 0; r < FE; r++) {
-            assert((r < n) == !(order[r] & M5_LIVE_DEAD));
-            if (r < n) assert(fwrite(disk + e * BANK + order[r] * ROW, ROW, 1, live) == 1);
-        }
-        at += n * ROW;
+        m5_live_entry *a = &p->live_entry[e / 4];
+        *a = (m5_live_entry){.key = e, .live = n, .offset = at};
+        for (uint32_t r = 0; r < n; r++) assert(fwrite(disk + e * BANK + order[r] * ROW, ROW, 1, live) == 1);
+        assert(m5_live_pack(weights, LD, FE, order, n, packed, false) && m5_live_pack(weights, LD, FE, order, n, packed, true));
+        assert(fseek(live, (long)m5_live_down(a, ROW), SEEK_SET) == 0);
+        assert(fwrite(packed, LD / 4 * m5_live_stride(FE, n), 1, live) == 1);
+        at = (uint64_t)(ftell(live) + M5_LIVE_ALIGN - 1) / M5_LIVE_ALIGN * M5_LIVE_ALIGN;
+        assert(fseek(live, (long)at, SEEK_SET) == 0);
+        if (n) { packed[FE / 8] ^= 1; assert(!m5_live_pack(weights, LD, FE, order, n, packed, true)); }
     }
+    free(packed);
     assert(fflush(live) == 0);
 
     for (int i = 0; i < T * LD; i++) {
@@ -525,8 +531,7 @@ static void test_m5_paged_cache(void) {
                 if (ok && t == T) ok = ds4_gpu_qwen4_moe_build_lists_tensor(g[j].router_logits, g[j].rx, g[j].top_idx, T, K, NE, T) &&
                                        m5_grouped_experts(&g[j], NULL, &l, g[j].rx, T);
                 if (ok && t < T) ok = (up_done || m5_ssd_up(&g[j], g[j].moe_h, g[j].latent, g[j].ssd_slots_gpu, up.type, t, K)) &&
-                                      ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g[j].routed_acc, g[j].moe_h, g[j].ssd_slots_gpu,
-                                          g[j].top_w, g[j].ssd_dn_pool, down.type, t, g[j].ssd_n_slots, K, g[j].ssd_max_rows, FE, LD);
+                                      m5_ssd_down(&g[j], down.type, t);
                 assert(ds4_gpu_end_commands());
                 failed += !ok;
                 assert(ok || broken);
@@ -537,21 +542,23 @@ static void test_m5_paged_cache(void) {
         else assert(!memcmp(ds4_gpu_tensor_contents(g[0].routed_acc), ds4_gpu_tensor_contents(g[1].routed_acc), t * LD * 4));
 
         /* Every page has one owner, and every expert in RAM the pages it needs. */
-        uint32_t seen = 0, owned = p->ssd_n_free_pages;
-        const m5_up_slot *table = ds4_gpu_tensor_contents(p->ssd_up_table);
-        for (uint32_t i = 0; i < p->ssd_n_free_pages; i++) seen |= 1u << p->ssd_free_page[i];
+        uint32_t owned = p->ssd_n_free_pages;
+        bool seen[PAGES] = {0};
+        const m5_slot *table = ds4_gpu_tensor_contents(p->ssd_table);
+        for (uint32_t i = 0; i < p->ssd_n_free_pages; i++) seen[p->ssd_free_page[i]] = true;
         for (int i = 0; i < SLOTS; i++) {
             owned += p->ssd_slot_pages[i];
-            for (int j = 0; j < p->ssd_slot_pages[i]; j++) seen |= 1u << table[i].page[j];
+            for (int j = 0; j < p->ssd_slot_pages[i]; j++) seen[table[i].page[j]] = true;
             if (p->ssd_slot_key[i] >= 0)
-                assert(p->ssd_layer_slot[p->ssd_slot_key[i]] == i && p->ssd_slot_pages[i] == m5_up_pages(p, 0, p->ssd_slot_key[i]));
+                assert(p->ssd_layer_slot[p->ssd_slot_key[i]] == i && p->ssd_slot_pages[i] == m5_expert_pages(p, 0, p->ssd_slot_key[i]));
         }
-        assert(owned == PAGES && seen == (1u << PAGES) - 1);
-        /* What the next expert finds after its live rows is NaN. */
+        assert(owned == PAGES);
+        for (int i = 0; i < PAGES; i++) assert(seen[i]);
+        /* What the next expert finds after its live weights is NaN. */
         for (uint32_t i = 0; i < p->ssd_n_free_pages; i++)
-            memset((uint8_t *)ds4_gpu_tensor_contents(p->ssd_up_pool) + p->ssd_free_page[i] * (BANK / 2), 0xff, BANK / 2);
+            memset((uint8_t *)ds4_gpu_tensor_contents(p->ssd_up_pool) + p->ssd_free_page[i] * (BANK / M5_PAGES), 0xff, BANK / M5_PAGES);
     }
-    /* Eight whole experts in one pass need 16 pages: an error, never a page taken from one of them. */
+    /* Eight whole experts in one pass need 128 pages: an error, never a page taken from one of them. */
     static const int32_t many[2 * K] = {1, 2, 3, 5, 6, 7, 9, 10};
     memcpy(p->ssd_top_idx_host, many, sizeof(many));
     assert(!m5_ssd_prepare_layer_from_host(p, &l, 0, 2, NULL, NULL, NULL, false, NULL));
@@ -567,7 +574,7 @@ static void test_m5_paged_cache(void) {
     ds4_gpu_cleanup();
     g_ds4_m5 = cfg;
     g_ds4_shape = saved;
-    puts("m5 live rows in pages: ok");
+    puts("m5 live weights in pages: ok");
 }
 
 /* The six inputs of a mixer in one launch give the bits of six. */

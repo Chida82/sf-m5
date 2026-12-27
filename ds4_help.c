@@ -253,7 +253,7 @@ static void print_cli_specific(FILE *fp, const help_colors *c, bool full) {
 static void print_cli_diagnostics(FILE *fp, const help_colors *c) {
     title(fp, c, "Diagnostics And Data Collection");
     opt(fp, c, "--inspect", "Load the model and print a summary only.");
-    opt(fp, c, "--write-live-experts", "Write ~/" SF_HOME "/models/live-*.experts once (11.5 GB for Flash), then exit. SSD streaming then skips the expert rows that cannot matter: faster, same output. Safe to delete.");
+    opt(fp, c, "--write-live-experts", "Write ~/" SF_HOME "/models/live-*.experts once (24 GB for Flash), then exit. SSD streaming then skips the expert weights that cannot matter: faster, same output. Safe to delete.");
     opt(fp, c, "--dump-tokens", "Print the exact CLI prompt token stream, then exit. Use --raw for literal text.");
     opt(fp, c, "--dump-logits FILE", "Write full next-token logits as JSON.");
     opt(fp, c, "--dump-logprobs FILE", "Write greedy continuation top-logprobs as JSON.");

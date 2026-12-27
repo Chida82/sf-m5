@@ -123,8 +123,8 @@ Where it comes from (numbers in brackets are changes in
   shared kernels save.
 - **MTP** (`110`, after the table's commit). The check of a draft uses each expert
   as it arrives from the SSD, instead of waiting for all of them. On the server
-  with the options of `sfctl` and the live-expert file, at the default sampling,
-  400 tokens, mean of three seeds:
+  with the options of `sfctl` and the live-expert file of `118`, at the default
+  sampling, 400 tokens, mean of three seeds:
 
   | Answer | plain t/s | `--mtp` t/s | |
   |---|---:|---:|---:|
@@ -132,10 +132,14 @@ Where it comes from (numbers in brackets are changes in
   | English prose | 18.4 | 21.3 | +16% |
   | Italian prose | 17.6 | 20.1 | +14% |
   | after a prompt of 7,000 tokens | 14.9 | 17.5 | +18% |
-- **Live-expert file** (`118`, after the table's commit). One expert in four has
-  many rows that are later multiplied by zero. With a file made once
-  (`docs/SSD_STREAMING.md`) they are neither read, nor kept, nor computed: +7 to
-  +10% on answers, +12 to +17% on follow-up turns.
+- **Live-expert file** (`118` and `128`, after the table's commit). One expert in
+  four has many weights that are zero, or are later multiplied by zero. With a
+  file made once (`docs/SSD_STREAMING.md`) they are neither read, nor kept, nor
+  computed. `118` skips the rows of `up`: +7 to +10% on answers, +12 to +17% on
+  follow-up turns. `128` skips the columns of `down` too: another +7 to +8% on
+  answers and +11 to +17% on follow-up turns. On the server with `--mtp`, two
+  seeds: code 19.7 -> 22.3 tokens/s, English prose 20.5 -> 22.6, Italian
+  20.5 -> 22.6.
 - **Larger default cache** (`108`, after the table's commit). 11 GiB kept aside
   for a prefill path that Mistral 5 does not use now hold experts: 70 GiB instead
   of 59 at `--ctx 131072`. Answers of 700 tokens, one run each: code 14.5 -> 15.9
@@ -282,8 +286,8 @@ Flash does not fit in 128 GB of RAM: `--ssd-streaming` keeps the dense
 weights resident and reads routed experts from the SSD into a GPU cache
 (about 70 GiB by default on a 128 GB Mac with `--ctx 131072`;
 `--ssd-streaming-cache-experts` changes it). `docs/SSD_STREAMING.md` and `docs/MISTRAL5.md` explain the
-mechanism. Run `--write-live-experts` once to make Flash 7 to 10% faster with an
-extra file of 11.5 GB (`docs/SSD_STREAMING.md`, "Live-expert file for Flash").
+mechanism. Run `--write-live-experts` once to make Flash about 18% faster with an
+extra file of 24 GB (`docs/SSD_STREAMING.md`, "Live-expert file for Flash").
 
 ## Vision
 

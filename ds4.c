@@ -26096,12 +26096,12 @@ typedef struct {
     ds4_gpu_tensor *ssd_guess_logits; /* [2, NE] in router_logits */
     struct m5_ssd_early *ssd_early;   /* [M5_SSD_EARLY] */
     ds4_gpu_tensor *ssd_split_counts; /* [2, NE] rows of each expert: in RAM, being read */
-    /* Paged up pool, only with a live-expert file (118) */
+    /* Paged pool, only with a live-expert file (118, 128) */
     int             live_fd;
     int32_t        *live_index;     /* [layers * n_experts] -> entry of the file or -1 */
     struct m5_live_entry *live_entry;
-    ds4_gpu_tensor *live_order;     /* [entries, FE] uint16 */
-    ds4_gpu_tensor *ssd_up_table;   /* [slots] m5_up_slot */
+    ds4_gpu_tensor *live_group;     /* [entries, FE / 8] uint32 */
+    ds4_gpu_tensor *ssd_table;      /* [slots] m5_slot; ssd_up_pool then holds both matrices */
     uint8_t        *ssd_slot_pages; /* pages each slot owns */
     uint32_t       *ssd_free_page;
     uint32_t        ssd_n_pages, ssd_n_free_pages;
@@ -29575,8 +29575,8 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     ds4_gpu_tensor_free(g->ssd_guess_R);
     ds4_gpu_tensor_free(g->ssd_guess_logits);
     ds4_gpu_tensor_free(g->ssd_split_counts);
-    ds4_gpu_tensor_free(g->live_order);
-    ds4_gpu_tensor_free(g->ssd_up_table);
+    ds4_gpu_tensor_free(g->live_group);
+    ds4_gpu_tensor_free(g->ssd_table);
     if (g->live_index) close(g->live_fd);
     free(g->live_index);
     free(g->live_entry);
@@ -29609,21 +29609,28 @@ static bool m5_ssd_pread_exact(int fd, void *buf, uint64_t nbytes, uint64_t offs
     return true;
 }
 
-/* Live-expert file (118). In Flash one expert in four has at least 25% of its
- * down columns filled with zeros, so the matching up rows cannot change the
- * result. The file holds the other up rows of those experts, in the GGUF's own
- * bytes, one after the other: the cache reads and keeps only those. It is
- * written once by --write-live-experts; without it everything is read from the
- * GGUF. Header, entries, row orders, then the rows of each expert, each at a
- * multiple of M5_LIVE_ALIGN. */
-#define M5_LIVE_MAGIC UINT64_C(0x31305645564c4653) /* "SFLVEV01" */
+/* Live-expert file (118, 128). In Flash one expert in four has at least 25% of
+ * its down columns filled with zeros: those columns, and the up rows that feed
+ * them, cannot change the result. The file holds the rest of those experts, and
+ * the cache reads and keeps only that. It is written once by
+ * --write-live-experts; without it everything is read from the GGUF.
+ * Header, entries, column groups, then for each expert its up rows, in the
+ * GGUF's own bytes, and its packed down matrix, each at a multiple of
+ * M5_LIVE_ALIGN.
+ * A group is the eight columns a SIMD lane reads from a block: four low nibbles
+ * and the four high ones of the same bytes. Its word is (live columns before
+ * it << 8) | the mask of its live ones. Up rows and packed columns follow this
+ * order. Packed down, for every four rows: the scales of each block, then one
+ * 16-bit word per live column, a nibble for each row. */
+#define M5_LIVE_MAGIC UINT64_C(0x32305645564c4653) /* "SFLVEV02" */
 #define M5_LIVE_ALIGN 16384u
-#define M5_LIVE_DEAD 0x8000u /* in an order: the row is not in the file */
 
-/* Where the up rows of a cache slot are, as metal/mistral5.metal reads it. */
-#define M5_UP_PAGE 1024u
-#define M5_UP_PAGES 8u
-typedef struct { uint32_t page[M5_UP_PAGES], live, order; } m5_up_slot;
+/* Where the matrices of a cache slot are, as metal/mistral5.metal reads it: the
+ * pages of up, then those of down. A page is an eighth of a whole matrix.
+ * live is the up rows there, group the expert's index in the column groups or
+ * UINT32_MAX if it is whole, in the GGUF's format. */
+#define M5_PAGES 8u
+typedef struct { uint32_t page[2 * M5_PAGES], live, group; } m5_slot;
 
 typedef struct {
     uint64_t magic, tag, file_bytes, index_hash;
@@ -29632,8 +29639,8 @@ typedef struct {
 
 typedef struct m5_live_entry {
     uint32_t key;    /* (il << 16) | expert */
-    uint32_t live;   /* rows in the file */
-    uint64_t offset;
+    uint32_t live;   /* up rows, and down columns, in the file */
+    uint64_t offset; /* of the up rows; down is at m5_live_down() */
 } m5_live_entry;
 
 static uint64_t m5_hash(uint64_t h, const void *p, uint64_t bytes) {
@@ -29670,9 +29677,9 @@ static uint64_t m5_live_tag(const ds4_model *m, const ds4_weights *w) {
     return h;
 }
 
-/* The up rows of one expert in the order the file keeps them, live ones first.
- * A row is dead if its down column holds only zeros, of either sign. */
-static uint32_t m5_live_order(const uint8_t *down, uint32_t ld, uint32_t fe, uint16_t *order) {
+/* The live columns of a down matrix: the group words, and the column numbers in
+ * the order of the file. A column is dead if it holds only zeros, of either sign. */
+static uint32_t m5_live_groups(const uint8_t *down, uint32_t ld, uint32_t fe, uint32_t *group, uint16_t *order) {
     uint8_t codes[DS4_MAX_FF_EXP / 32][16] = {{0}};
     bool nan[DS4_MAX_FF_EXP / 32] = {0};
     for (uint32_t r = 0; r < ld; r++) {
@@ -29681,16 +29688,47 @@ static uint32_t m5_live_order(const uint8_t *down, uint32_t ld, uint32_t fe, uin
             for (uint32_t i = 0; i < 16; i++) codes[b][i] |= down[1 + i];
         }
     }
-    uint32_t live = 0, dead = fe;
-    for (uint32_t c = 0; c < fe; c++) {
-        const uint8_t v = codes[c / 32][c % 16];
-        if (nan[c / 32] || (v & (c % 32 < 16 ? 0x07 : 0x70))) order[live++] = (uint16_t)c;
-    }
-    for (uint32_t c = fe, at = live; c-- > 0;) {
-        if (at && order[at - 1] == c) at--;
-        else order[--dead] = (uint16_t)(c | M5_LIVE_DEAD);
+    uint32_t live = 0;
+    for (uint32_t g = 0; g < fe / 8; g++) {
+        group[g] = live << 8;
+        for (uint32_t j = 0; j < 8; j++) {
+            const uint32_t b = g / 4, i = g % 4 * 4 + j % 4;
+            if (!nan[b] && !(codes[b][i] & (j < 4 ? 0x07 : 0x70))) continue;
+            group[g] |= 1u << j;
+            order[live++] = (uint16_t)(b * 32 + i + j / 4 * 16);
+        }
     }
     return live;
+}
+
+/* Bytes of four packed down rows. */
+static uint64_t m5_live_stride(uint32_t fe, uint32_t live) {
+    return fe / 8 + 2 * (uint64_t)live;
+}
+
+static uint64_t m5_live_down(const m5_live_entry *a, uint64_t up_row) {
+    return (a->offset + a->live * up_row + M5_LIVE_ALIGN - 1) / M5_LIVE_ALIGN * M5_LIVE_ALIGN;
+}
+
+/* Pack a down matrix, or check that a packed one holds the same weights. */
+static bool m5_live_pack(const uint8_t *down, uint32_t ld, uint32_t fe, const uint16_t *order, uint32_t live,
+                         uint8_t *packed, bool check) {
+    const uint32_t blocks = fe / 32;
+    for (uint32_t r = 0; r < ld; r++, down += blocks * 17) {
+        uint8_t *scale = packed + r / 4 * m5_live_stride(fe, live) + r % 4;
+        uint16_t *code = (uint16_t *)(packed + r / 4 * m5_live_stride(fe, live) + blocks * 4);
+        uint32_t n = 0;
+        for (uint32_t b = 0; b < blocks; b++) {
+            if (!check) scale[b * 4] = down[b * 17];
+            else if (scale[b * 4] != down[b * 17]) return false;
+        }
+        for (; n < live; n++) {
+            const uint32_t c = order[n], v = down[c / 32 * 17 + 1 + c % 16] >> (c % 32 / 16 * 4) & 15;
+            if (!check) code[n] = (uint16_t)((r % 4 ? code[n] : 0) | v << (r % 4 * 4));
+            else if ((code[n] >> (r % 4 * 4) & 15) != v) return false;
+        }
+    }
+    return true;
 }
 
 static bool m5_live_path(char *path, size_t n, uint64_t tag) {
@@ -29719,11 +29757,13 @@ int ds4_engine_write_live_experts(ds4_engine *e) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
     uint16_t *orders = xmalloc((size_t)layers * ne * fe * sizeof(*orders));
+    uint32_t *groups = xmalloc((size_t)layers * ne * (fe / 8) * sizeof(*groups));
     uint32_t *live = xcalloc((size_t)layers * ne, sizeof(*live));
     dispatch_apply((size_t)layers * ne, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         const ds4_tensor *u, *d;
         if (!m5_moe_banks(w, (uint32_t)(i / ne), &u, &d)) return;
-        live[i] = 1 + m5_live_order(m->map + d->abs_offset + i % ne * (d->bytes / ne), ld, fe, orders + i * fe);
+        live[i] = 1 + m5_live_groups(m->map + d->abs_offset + i % ne * (d->bytes / ne), ld, fe,
+                                     groups + i * (fe / 8), orders + i * fe);
     });
     uint64_t total = 0, dead = 0;
     m5_live_entry *entry = xcalloc((size_t)layers * ne, sizeof(*entry));
@@ -29733,41 +29773,48 @@ int ds4_engine_write_live_experts(ds4_engine *e) {
         dead += fe - (live[i] - 1);
         if (live[i] - 1 > fe / 4 * 3) continue;
         memmove(orders + (uint64_t)h.count * fe, orders + (uint64_t)i * fe, fe * sizeof(*orders));
+        memmove(groups + (uint64_t)h.count * (fe / 8), groups + (uint64_t)i * (fe / 8), fe / 8 * sizeof(*groups));
         entry[h.count++] = (m5_live_entry){.key = i / ne << 16 | i % ne, .live = live[i] - 1};
     }
-    const uint64_t entries = h.count * sizeof(*entry), order_bytes = (uint64_t)h.count * fe * sizeof(*orders);
-    uint64_t at = sizeof(h) + entries + order_bytes;
+    const uint64_t entries = h.count * sizeof(*entry), group_bytes = (uint64_t)h.count * (fe / 8) * sizeof(*groups);
+    uint64_t at = sizeof(h) + entries + group_bytes;
     for (uint32_t i = 0; i < h.count; i++) {
-        entry[i].offset = at = (at + M5_LIVE_ALIGN - 1) / M5_LIVE_ALIGN * M5_LIVE_ALIGN;
-        at += entry[i].live * row;
+        entry[i].offset = (at + M5_LIVE_ALIGN - 1) / M5_LIVE_ALIGN * M5_LIVE_ALIGN;
+        at = m5_live_down(&entry[i], row) + ld / 4 * m5_live_stride(fe, entry[i].live);
     }
     h.file_bytes = at;
-    h.index_hash = m5_hash(m5_hash(h.tag, entry, entries), orders, order_bytes);
-    fprintf(stderr, "ds4: %.2f%% of the rows are dead; %u of %llu experts have at least 25%%, "
-            "their live rows take %.2f GiB\n", total ? 100.0 * dead / total : 0.0, h.count,
+    h.index_hash = m5_hash(m5_hash(h.tag, entry, entries), groups, group_bytes);
+    fprintf(stderr, "ds4: %.2f%% of the columns are dead; %u of %llu experts have at least 25%%, "
+            "the rest of them takes %.2f GiB\n", total ? 100.0 * dead / total : 0.0, h.count,
             (unsigned long long)(total / fe), at / 1073741824.0);
 
     const int fd = h.count ? open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644) : -1;
     __block int bad = fd < 0 || pwrite(fd, &h, sizeof(h), 0) != sizeof(h) ||
                       pwrite(fd, entry, entries, sizeof(h)) != (ssize_t)entries ||
-                      pwrite(fd, orders, order_bytes, sizeof(h) + entries) != (ssize_t)order_bytes;
-    /* Write, then read every row back and compare it with the GGUF. */
+                      pwrite(fd, groups, group_bytes, sizeof(h) + entries) != (ssize_t)group_bytes;
+    /* Write, then read every weight back and compare it with the GGUF. */
     for (int check = 0; check < 2 && !bad; check++) {
         dispatch_apply(h.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
             const ds4_tensor *u, *d;
             m5_moe_banks(w, entry[i].key >> 16, &u, &d);
-            const uint8_t *src = m->map + u->abs_offset + (entry[i].key & 0xffff) * (u->bytes / ne);
-            const uint64_t bytes = entry[i].live * row;
-            uint8_t *buf = xmalloc(bytes + 1);
-            bool ok = !check || pread(fd, buf, bytes, (off_t)entry[i].offset) == (ssize_t)bytes;
-            for (uint32_t r = 0; ok && r < entry[i].live; r++) {
+            const uint32_t e = entry[i].key & 0xffff, n = entry[i].live;
+            const uint8_t *src = m->map + u->abs_offset + e * (u->bytes / ne);
+            const uint8_t *down_src = m->map + d->abs_offset + e * (d->bytes / ne);
+            const uint64_t dn_at = m5_live_down(&entry[i], row), dn_bytes = ld / 4 * m5_live_stride(fe, n);
+            uint8_t *buf = xmalloc(n * row + 1), *packed = xmalloc(dn_bytes);
+            bool ok = !check || (m5_ssd_pread_exact(fd, buf, n * row, entry[i].offset) &&
+                                 m5_ssd_pread_exact(fd, packed, dn_bytes, dn_at));
+            for (uint32_t r = 0; ok && r < n; r++) {
                 const uint8_t *want = src + orders[i * fe + r] * row;
                 if (check) ok = memcmp(buf + r * row, want, row) == 0;
                 else memcpy(buf + r * row, want, row);
             }
-            if (!check) ok = pwrite(fd, buf, bytes, (off_t)entry[i].offset) == (ssize_t)bytes;
+            ok = ok && m5_live_pack(down_src, ld, fe, orders + i * fe, n, packed, check);
+            if (!check) ok = pwrite(fd, buf, n * row, (off_t)entry[i].offset) == (ssize_t)(n * row) &&
+                             pwrite(fd, packed, dn_bytes, (off_t)dn_at) == (ssize_t)dn_bytes;
             if (!ok) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
             free(buf);
+            free(packed);
         });
         if (!check && fsync(fd) != 0) bad = 1;
     }
@@ -29775,10 +29822,11 @@ int ds4_engine_write_live_experts(ds4_engine *e) {
     if (!bad && rename(tmp, path) != 0) bad = 1;
     if (bad && fd >= 0) unlink(tmp);
     if (bad) fprintf(stderr, "ds4: cannot write %s: %s\n", path, h.count ? strerror(errno) : "no expert is worth it");
-    else fprintf(stderr, "ds4: every row matches the GGUF, written %s\n", path);
+    else fprintf(stderr, "ds4: every weight matches the GGUF, written %s\n", path);
     free(entry);
     free(live);
     free(orders);
+    free(groups);
     return bad;
 }
 
@@ -29791,7 +29839,7 @@ static bool m5_live_open(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weig
     struct stat st;
     g->live_fd = -1;
     if (env && !strcmp(env, "0")) return false;
-    if (fe % M5_UP_PAGE || fe / M5_UP_PAGE > M5_UP_PAGES) return false;
+    if (fe % (32 * M5_PAGES) || g_ds4_m5.expert_latent_dim % (32 * M5_PAGES)) return false;
     const uint64_t tag = m5_live_tag(m, w);
     if (!m5_live_path(path, sizeof(path), tag)) return false;
     const int fd = open(path, O_RDONLY);
@@ -29801,20 +29849,20 @@ static bool m5_live_open(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weig
               h.experts == ne && h.rows == fe && h.cols == g_ds4_m5.expert_latent_dim &&
               h.count > 0 && h.count <= layers * ne;
     const uint64_t entries = ok ? h.count * sizeof(m5_live_entry) : 0;
-    const uint64_t orders = ok ? (uint64_t)h.count * fe * sizeof(uint16_t) : 0;
+    const uint64_t groups = ok ? (uint64_t)h.count * (fe / 8) * sizeof(uint32_t) : 0;
     if (ok) {
         g->live_entry = xmalloc(entries);
-        g->live_order = ds4_gpu_tensor_alloc(orders);
-        ok = g->live_order && m5_ssd_pread_exact(fd, g->live_entry, entries, sizeof(h)) &&
-             m5_ssd_pread_exact(fd, ds4_gpu_tensor_contents(g->live_order), orders, sizeof(h) + entries) &&
-             m5_hash(m5_hash(tag, g->live_entry, entries), ds4_gpu_tensor_contents(g->live_order), orders) == h.index_hash;
+        g->live_group = ds4_gpu_tensor_alloc(groups);
+        ok = g->live_group && m5_ssd_pread_exact(fd, g->live_entry, entries, sizeof(h)) &&
+             m5_ssd_pread_exact(fd, ds4_gpu_tensor_contents(g->live_group), groups, sizeof(h) + entries) &&
+             m5_hash(m5_hash(tag, g->live_entry, entries), ds4_gpu_tensor_contents(g->live_group), groups) == h.index_hash;
     }
     if (!ok) {
         fprintf(stderr, "ds4: ignoring a damaged %s: delete it, or make it again with --write-live-experts\n", path);
         free(g->live_entry);
-        ds4_gpu_tensor_free(g->live_order);
+        ds4_gpu_tensor_free(g->live_group);
         g->live_entry = NULL;
-        g->live_order = NULL;
+        g->live_group = NULL;
         close(fd);
         return false;
     }
@@ -29831,31 +29879,56 @@ static const m5_live_entry *m5_live_find(const ds4_m5_gpu_graph *g, uint32_t il,
     return i < 0 ? NULL : &g->live_entry[i];
 }
 
-static uint32_t m5_up_pages(const ds4_m5_gpu_graph *g, uint32_t il, uint32_t expert) {
-    const m5_live_entry *a = m5_live_find(g, il, expert);
-    return ((a ? a->live : DS4_N_FF_EXP) + M5_UP_PAGE - 1) / M5_UP_PAGE;
+static uint64_t m5_page_bytes(const ds4_m5_gpu_graph *g) {
+    return g->ssd_up_exp_bytes / M5_PAGES;
 }
 
-/* Share the same bytes between down matrices and up pages: as many slots as fit
- * if the cache holds the usual mix of experts. */
+/* Bytes a page holds of a matrix: all, or whole packed rows. */
+static uint64_t m5_page_used(const ds4_m5_gpu_graph *g, const m5_live_entry *a, bool down) {
+    const uint64_t page = m5_page_bytes(g), stride = a && down ? m5_live_stride(DS4_N_FF_EXP, a->live) : page;
+    return page / stride * stride;
+}
+
+static uint64_t m5_matrix_bytes(const ds4_m5_gpu_graph *g, const m5_live_entry *a, bool down) {
+    if (!a) return g->ssd_up_exp_bytes;
+    return down ? g_ds4_m5.expert_latent_dim / 4 * m5_live_stride(DS4_N_FF_EXP, a->live) :
+                  a->live * (g->ssd_up_exp_bytes / DS4_N_FF_EXP);
+}
+
+static uint32_t m5_matrix_pages(const ds4_m5_gpu_graph *g, const m5_live_entry *a, bool down) {
+    const uint64_t used = m5_page_used(g, a, down);
+    return (uint32_t)((m5_matrix_bytes(g, a, down) + used - 1) / used);
+}
+
+static uint32_t m5_expert_pages(const ds4_m5_gpu_graph *g, uint32_t il, uint32_t expert) {
+    const m5_live_entry *a = m5_live_find(g, il, expert);
+    return m5_matrix_pages(g, a, false) + m5_matrix_pages(g, a, true);
+}
+
+/* One pool of pages for both matrices, as large as the two plain ones: as many
+ * slots as fit if the cache holds the usual mix of experts.
+ * shortcut: a single Metal buffer, at most 80 GiB on a 128 GB Mac; split it in
+ * two if a larger cache falls back to whole experts. */
 static bool m5_paged_pool(ds4_m5_gpu_graph *g, const ds4_weights *w) {
-    const uint32_t ne = DS4_N_EXPERT, most = DS4_N_FF_EXP / M5_UP_PAGE;
-    const uint64_t page = g->ssd_up_exp_bytes / most;
+    const uint32_t ne = DS4_N_EXPERT;
     uint64_t pages = 0, experts = 0;
+    if (g->ssd_up_exp_bytes != g->ssd_dn_exp_bytes) return false;
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
         const ds4_tensor *up, *down;
         if (!m5_moe_banks(w, il, &up, &down)) continue;
-        if (up->type != DS4_TENSOR_MXFP4) return false;
+        if (up->type != DS4_TENSOR_MXFP4 || down->type != DS4_TENSOR_MXFP4) return false;
         experts += ne;
-        for (uint32_t e = 0; e < ne; e++) pages += m5_up_pages(g, il, e);
+        for (uint32_t e = 0; e < ne; e++) pages += m5_expert_pages(g, il, e);
     }
-    const uint64_t bytes = g->ssd_n_slots * (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes);
-    uint64_t slots = bytes * experts / (g->ssd_dn_exp_bytes * experts + page * pages);
+    const uint64_t have = (uint64_t)g->ssd_n_slots * 2 * M5_PAGES;
+    uint64_t slots = have * experts / pages;
     if (slots > experts) slots = experts;
     /* Two layers of whole experts must fit while a prompt is read. */
     if (slots < 4 * ne) return false;
+    g->ssd_up_pool = ds4_gpu_tensor_alloc(have * m5_page_bytes(g));
+    if (!g->ssd_up_pool) return false;
     g->ssd_n_slots = (uint32_t)slots;
-    g->ssd_n_pages = (uint32_t)((bytes - slots * g->ssd_dn_exp_bytes) / page);
+    g->ssd_n_pages = (uint32_t)have;
     return true;
 }
 
@@ -29895,7 +29968,7 @@ static void m5_ssd_lru_demote(ds4_m5_gpu_graph *g, int32_t s) {
 
 /* Pages for a slot from the free ones. Safe while its old expert is in use. */
 static bool m5_ssd_grow(ds4_m5_gpu_graph *g, int32_t s, uint32_t need) {
-    m5_up_slot *t = (m5_up_slot *)ds4_gpu_tensor_contents(g->ssd_up_table) + s;
+    m5_slot *t = (m5_slot *)ds4_gpu_tensor_contents(g->ssd_table) + s;
     if (g->ssd_slot_pages[s] + g->ssd_n_free_pages < need) return false;
     while (g->ssd_slot_pages[s] < need)
         t->page[g->ssd_slot_pages[s]++] = g->ssd_free_page[--g->ssd_n_free_pages];
@@ -29905,7 +29978,7 @@ static bool m5_ssd_grow(ds4_m5_gpu_graph *g, int32_t s, uint32_t need) {
 /* Give an evicted slot the pages its next expert needs: the extra ones go back,
  * the missing ones come from the least recent experts not used since mark. */
 static bool m5_ssd_fit(ds4_m5_gpu_graph *g, int32_t s, uint32_t need, uint64_t mark) {
-    m5_up_slot *table = ds4_gpu_tensor_contents(g->ssd_up_table);
+    m5_slot *table = ds4_gpu_tensor_contents(g->ssd_table);
     while (g->ssd_slot_pages[s] > need)
         g->ssd_free_page[g->ssd_n_free_pages++] = table[s].page[--g->ssd_slot_pages[s]];
     for (int32_t t = g->ssd_lru_tail; !m5_ssd_grow(g, s, need);) {
@@ -29926,33 +29999,32 @@ static bool m5_ssd_fit(ds4_m5_gpu_graph *g, int32_t s, uint32_t need, uint64_t m
 static void m5_ssd_slot_set(ds4_m5_gpu_graph *g, int32_t s, uint32_t il, uint32_t expert) {
     g->ssd_layer_slot[(size_t)il * DS4_N_EXPERT + expert] = s;
     g->ssd_slot_key[s] = (int32_t)((il << 16) | expert);
-    if (!g->ssd_up_table) return;
-    m5_up_slot *t = (m5_up_slot *)ds4_gpu_tensor_contents(g->ssd_up_table) + s;
+    if (!g->ssd_table) return;
+    m5_slot *t = (m5_slot *)ds4_gpu_tensor_contents(g->ssd_table) + s;
     const m5_live_entry *a = m5_live_find(g, il, expert);
     t->live = a ? a->live : DS4_N_FF_EXP;
-    t->order = a ? (uint32_t)(a - g->live_entry) : UINT32_MAX;
+    t->group = a ? (uint32_t)(a - g->live_entry) : UINT32_MAX;
 }
 
 /* One matrix of an expert, from the GGUF at base or from the live-expert file. */
 static bool m5_ssd_read_matrix(const ds4_m5_gpu_graph *g, uint64_t base, uint32_t il, uint32_t expert,
                                int32_t s, bool down) {
     const uint64_t bytes = down ? g->ssd_dn_exp_bytes : g->ssd_up_exp_bytes;
-    uint8_t *pool = ds4_gpu_tensor_contents(down ? g->ssd_dn_pool : g->ssd_up_pool);
+    uint8_t *pool = ds4_gpu_tensor_contents(down && !g->ssd_table ? g->ssd_dn_pool : g->ssd_up_pool);
     if (!pool) return false;
-    if (down || !g->ssd_up_table)
-        return m5_ssd_pread_exact(g->ssd_fd, pool + s * bytes, bytes, base + expert * bytes);
-    const uint64_t page = bytes / (DS4_N_FF_EXP / M5_UP_PAGE);
+    if (!g->ssd_table) return m5_ssd_pread_exact(g->ssd_fd, pool + s * bytes, bytes, base + expert * bytes);
     const m5_live_entry *a = m5_live_find(g, il, expert);
-    const m5_up_slot *t = (const m5_up_slot *)ds4_gpu_tensor_contents(g->ssd_up_table) + s;
-    const uint64_t offset = a ? a->offset : base + expert * bytes;
-    const uint64_t total = a ? a->live * (bytes / DS4_N_FF_EXP) : bytes;
+    const uint32_t *page = ((const m5_slot *)ds4_gpu_tensor_contents(g->ssd_table))[s].page +
+                           (down ? m5_matrix_pages(g, a, false) : 0);
+    const uint64_t used = m5_page_used(g, a, down), total = m5_matrix_bytes(g, a, down);
+    const uint64_t offset = !a ? base + expert * bytes : down ? m5_live_down(a, bytes / DS4_N_FF_EXP) : a->offset;
     for (uint64_t at = 0; at < total;) {
-        struct iovec v[M5_UP_PAGES];
+        struct iovec v[M5_PAGES];
         int n = 0;
         uint64_t end = at;
         while (end < total) {
-            const uint64_t in = end % page, left = page - in < total - end ? page - in : total - end;
-            uint8_t *dst = pool + t->page[end / page] * page + in;
+            const uint64_t in = end % used, left = used - in < total - end ? used - in : total - end;
+            uint8_t *dst = pool + page[end / used] * m5_page_bytes(g) + in;
             if (n && (uint8_t *)v[n-1].iov_base + v[n-1].iov_len == dst) v[n-1].iov_len += left;
             else v[n++] = (struct iovec){dst, left};
             end += left;
@@ -30058,7 +30130,7 @@ static void m5_ssd_ahead_start(ds4_m5_gpu_graph *g, m5_ssd_ahead *a,
         const uint32_t e = a->ids[i];
         if (e >= ne || map[e] >= 0 || seen[e]) continue;
         seen[e] = true;
-        const uint32_t pages = g->ssd_up_table ? m5_up_pages(g, il, e) : 0;
+        const uint32_t pages = g->ssd_table ? m5_expert_pages(g, il, e) : 0;
         int32_t slot = -1;
         if (unused < g->ssd_n_slots && (!pages || m5_ssd_grow(g, (int32_t)unused, pages))) {
             slot = unused++;
@@ -30107,7 +30179,7 @@ static void m5_ssd_ahead_finish(ds4_m5_gpu_graph *g, m5_ssd_ahead *a, uint32_t n
         if (a->status[i] > 0 && wanted[e]) {
             g->ssd_useful++;
             m5_ssd_slot_set(g, s, a->layer, e);
-            if (g->ssd_up_table) (void)m5_ssd_fit(g, s, m5_up_pages(g, a->layer, e), 0); /* only gives pages back */
+            if (g->ssd_table) (void)m5_ssd_fit(g, s, m5_expert_pages(g, a->layer, e), 0); /* only gives pages back */
         } else {
             /* A short read is retried by the regular miss path. */
             g->ssd_slot_key[s] = -1;
@@ -30123,11 +30195,22 @@ static void m5_ssd_ahead_finish(ds4_m5_gpu_graph *g, m5_ssd_ahead *a, uint32_t n
 static bool m5_ssd_up(ds4_m5_gpu_graph *g, ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids,
                       uint32_t type, uint32_t T, uint32_t k) {
     const uint32_t ld = g_ds4_m5.expert_latent_dim, fe = DS4_N_FF_EXP;
-    if (g->ssd_up_table)
-        return ds4_gpu_m5_up_paged_tensor(out, x, NULL, NULL, ids, g->ssd_up_pool, g->ssd_up_table, g->live_order,
-                                          0, T, k, ld, fe, g_ds4_m5.sqrelu_clamp) != 0;
+    if (g->ssd_table)
+        return ds4_gpu_m5_up_paged_tensor(out, x, ids, g->ssd_up_pool, g->ssd_table, T, k, ld, fe,
+                                          g_ds4_m5.sqrelu_clamp) != 0;
     return ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(out, x, ids, g->ssd_up_pool, type, T, g->ssd_n_slots,
                                                        k, g->ssd_max_rows, ld, fe, g_ds4_m5.sqrelu_clamp) != 0;
+}
+
+/* The down projections of T rows and their weighted sum. */
+static bool m5_ssd_down(ds4_m5_gpu_graph *g, uint32_t type, uint32_t T) {
+    const uint32_t ld = g_ds4_m5.expert_latent_dim, fe = DS4_N_FF_EXP, k = DS4_N_EXPERT_USED;
+    if (g->ssd_table)
+        return ds4_gpu_m5_down_paged_tensor(g->routed_acc, g->moe_h, g->ssd_slots_gpu, g->top_w, g->ssd_up_pool,
+                                            g->ssd_table, g->live_group, T, k, fe, ld) != 0;
+    return ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h, g->ssd_slots_gpu, g->top_w,
+                                                        g->ssd_dn_pool, type, T, g->ssd_n_slots, k,
+                                                        g->ssd_max_rows, fe, ld) != 0;
 }
 
 static bool m5_ssd_up_ready(ds4_m5_gpu_graph *g, const ds4_layer_weights *l, uint32_t mask) {
@@ -30230,7 +30313,7 @@ static m5_ssd_early *m5_ssd_early_take(ds4_m5_gpu_graph *g, uint32_t il, uint32_
     const int32_t old = g->ssd_slot_key[s];
     if (old >= 0) g->ssd_layer_slot[(size_t)(old >> 16) * ne + (old & 0xffff)] = -1;
     g->ssd_slot_key[s] = -1;
-    if (g->ssd_up_table && !m5_ssd_fit(g, s, m5_up_pages(g, il, expert), g->ssd_clock)) return NULL;
+    if (g->ssd_table && !m5_ssd_fit(g, s, m5_expert_pages(g, il, expert), g->ssd_clock)) return NULL;
     g->ssd_slot_lru[s] = UINT64_MAX;
     *a = (m5_ssd_early){.slot = s, .route = -1, .layer = il, .expert = expert};
     return a;
@@ -30357,12 +30440,14 @@ static bool m5_grouped_experts(ds4_m5_gpu_graph *g, const ds4_model *m, const ds
     const uint32_t nw = g->ssd_streaming ? g->ssd_n_slots : NE;
     const void *map = m ? m->map : NULL;
     const uint64_t size = m ? m->size : 0;
-    return (g->ssd_up_table ?
-            ds4_gpu_m5_up_paged_tensor(g->moe_h, g->latent, g->router_logits, counts, ids, g->ssd_up_pool,
-                g->ssd_up_table, g->live_order, NE, T, K, LD, FE, g_ds4_m5.sqrelu_clamp) :
-            ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, g->router_logits, counts,
+    if (g->ssd_table)
+        return ds4_gpu_m5_expert_mm_paged_tensor(g->moe_h, g->latent, g->router_logits, counts, ids, g->ssd_up_pool,
+                    g->ssd_table, g->live_group, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp) &&
+               ds4_gpu_m5_expert_mm_paged_tensor(g->ffn_h, g->moe_h, g->router_logits, counts, ids, g->ssd_up_pool,
+                    g->ssd_table, g->live_group, NE, T, K, FE, LD, false, 0);
+    return ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, g->router_logits, counts,
                 ids, g->ssd_up_pool, map, size, l->ffn_up_exps->abs_offset,
-                l->ffn_up_exps->type, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp)) &&
+                l->ffn_up_exps->type, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp) &&
            ds4_gpu_m5_expert_mm_tensor(g->ffn_h, g->moe_h, g->router_logits, counts,
                 ids, g->ssd_dn_pool, map, size, l->ffn_down_exps->abs_offset,
                 l->ffn_down_exps->type, nw, NE, T, K, FE, LD, false, 0);
@@ -30479,7 +30564,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
 
         g->ssd_slot_lru[victim] = pin_mark;
         g->ssd_slot_key[victim] = -1;
-        if (g->ssd_up_table && !m5_ssd_fit(g, victim, m5_up_pages(g, il, e), pin_mark)) { ok = false; break; }
+        if (g->ssd_table && !m5_ssd_fit(g, victim, m5_expert_pages(g, il, e), pin_mark)) { ok = false; break; }
         m5_ssd_slot_set(g, victim, il, e);
         g->ssd_misses++;
         slots[i] = victim;
@@ -30758,10 +30843,12 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
          g->latent && g->routed_acc && g->routed_norm && g->moe_h && g->logits && g->argmax_id && g->d_pos0;
 
     if (ok && g->ssd_streaming) {
-        const uint64_t up_pool = g->ssd_n_pages ? g->ssd_n_pages * (g->ssd_up_exp_bytes / (FE / M5_UP_PAGE)) :
-                                                  g->ssd_n_slots * g->ssd_up_exp_bytes;
-        g->ssd_up_pool      = ds4_gpu_tensor_alloc(up_pool);
-        g->ssd_dn_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_dn_exp_bytes);
+        const uint64_t pool = g->ssd_n_pages ? g->ssd_n_pages * m5_page_bytes(g) :
+                              g->ssd_n_slots * (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes);
+        if (!g->ssd_n_pages) {
+            g->ssd_up_pool  = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_up_exp_bytes);
+            g->ssd_dn_pool  = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_dn_exp_bytes);
+        }
         g->ssd_slots_gpu    = m5_alloc_i32(T * K);
         g->ssd_slot_key     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
         g->ssd_slot_lru     = xcalloc((size_t)g->ssd_n_slots, sizeof(uint64_t));
@@ -30793,19 +30880,19 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         }
         g->ssd_split_counts = m5_alloc_i32(2 * NE);
         if (g->ssd_n_pages) {
-            g->ssd_up_table = ds4_gpu_tensor_alloc(g->ssd_n_slots * sizeof(m5_up_slot));
+            g->ssd_table = ds4_gpu_tensor_alloc(g->ssd_n_slots * sizeof(m5_slot));
             g->ssd_slot_pages = xcalloc(g->ssd_n_slots, 1);
             g->ssd_free_page = xmalloc(g->ssd_n_pages * sizeof(uint32_t));
             for (uint32_t i = 0; i < g->ssd_n_pages; i++) g->ssd_free_page[i] = g->ssd_n_pages - 1 - i;
             g->ssd_n_free_pages = g->ssd_n_pages;
-            ok = ok && g->ssd_up_table;
+            ok = ok && g->ssd_table;
         }
-        ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu && g->ssd_split_counts;
+        ok = ok && g->ssd_up_pool && (g->ssd_dn_pool || g->ssd_n_pages) && g->ssd_slots_gpu && g->ssd_split_counts;
         if (ok) {
             fprintf(stderr, "ds4: Mistral 5 SSD expert cache: %u slots (%.2f GiB GPU pool, %s)\n",
                     g->ssd_n_slots,
-                    (double)(up_pool + g->ssd_n_slots * g->ssd_dn_exp_bytes) / (1024.0 * 1024.0 * 1024.0),
-                    g->ssd_n_pages ? "live rows only" :
+                    (double)pool / (1024.0 * 1024.0 * 1024.0),
+                    g->ssd_n_pages ? "live weights only" :
                     g->ssd_direct_ptr ? "zero-copy parallel NVMe" : "parallel staged NVMe");
         }
     }
@@ -31288,9 +31375,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                         NULL, NULL, NULL, NULL, T, K, K, LD, 0);
             } else if (g->ssd_streaming) {
                 if (!up_done) ok = ok && m5_ssd_up(g, g->moe_h, g->latent, g->ssd_slots_gpu, l->ffn_up_exps->type, T, K);
-                ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
-                        g->ssd_slots_gpu, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
-                        T, g->ssd_n_slots, K, g->ssd_max_rows, FE, LD);
+                ok = ok && m5_ssd_down(g, l->ffn_down_exps->type, T);
             } else if (g->tp_world == 2u) {
                 const uint32_t low = NE / 2u;
                 const uint32_t exp_first = g->tp_rank == 1u ? low : 0u;
@@ -31548,9 +31633,7 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                                                           NULL, &up_done, NULL, false, NULL);
                 if (!up_done) ok = ok && m5_ssd_up(g, g->moe_h, g->latent, g->ssd_slots_gpu,
                                                    w->m5_mtp_up_exps->type, 1, K);
-                ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
-                              g->ssd_slots_gpu, g->top_w, g->ssd_dn_pool, w->m5_mtp_down_exps->type,
-                              1, g->ssd_n_slots, K, g->ssd_max_rows, FE, LD);
+                ok = ok && m5_ssd_down(g, w->m5_mtp_down_exps->type, 1);
             } else {
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_tensor(g->moe_h, g->latent, g->top_idx,
                               m->map, m->size, w->m5_mtp_up_exps->abs_offset, w->m5_mtp_up_exps->type,

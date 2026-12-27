@@ -1565,7 +1565,7 @@ template<uint N>
 static inline void m5_expert_reg_tile(
         constant m5_mm_args &a, device const float *x, device const char *w,
         device const int *list, device float *out, uint n, uint row,
-        uint first, short2 xy, device const ushort *order = nullptr, uint live_rows = UINT_MAX) {
+        uint first, short2 xy) {
     constexpr uint M = 4;
     simdgroup_float8x8 acc[M][N];
     device const float *src[N][2];
@@ -1604,12 +1604,7 @@ static inline void m5_expert_reg_tile(
             device float *dst = out + (uint64_t)pair[j][c] * a.rows + row + uint(xy.y);
             FOR_UNROLL (uint i = 0; i < M; i++) {
                 const float y = acc[i][j].thread_elements()[c];
-                const float v = a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
-                if (!order) dst[8u * i] = v;
-                else {
-                    const uint r = row + uint(xy.y) + 8u * i;
-                    out[(uint64_t)pair[j][c] * a.rows + (order[r] & 0x7fff)] = r < live_rows ? v : 0;
-                }
+                dst[8u * i] = a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
             }
         }
     }
@@ -1638,22 +1633,108 @@ kernel void kernel_m5_expert_mm_reg(
     }
 }
 
-/* Where the up rows of a cache slot are (118): pages of 1,024 rows, the live
- * rows of the expert first. order is the expert's list of row numbers, or
- * UINT_MAX if every row is there, in the GGUF's order. */
-#define M5_UP_PAGE 1024u
-struct m5_up_slot { uint page[8], live, order; };
+/* A slot of a cache that keeps only the weights that matter (118, 128): the
+ * pages of up, then those of down, each an eighth of a whole matrix. live is the
+ * up rows there. group is where the expert's column groups start, or UINT_MAX if
+ * it is whole and in the GGUF's format. The up products of the live rows sit one
+ * after the other, and the packed down matrix has their columns in that order:
+ * for every four rows the scales of each block, then a 16-bit word per column,
+ * one nibble a row. A column group is (live columns before it << 8) | mask, for
+ * the eight columns of m5_mxfp4_dot4's inner sum. */
+struct m5_slot { uint page[16], live, group; };
 
-static inline device const char *m5_up_row(device const char *pool, device const m5_up_slot &s, uint row, uint stride) {
-    return pool + ((uint64_t)s.page[row / M5_UP_PAGE] * M5_UP_PAGE + row % M5_UP_PAGE) * stride;
+static inline device const char *m5_up_row(device const char *pool, device const m5_slot &s,
+                                           uint row, uint rows, uint64_t stride) {
+    const uint n = rows / 8u;
+    return pool + (s.page[row / n] * (uint64_t)n + row % n) * stride;
 }
 
-/* kernel_m5_expert_mm_reg for the up matrices of a paged cache */
+static inline device const char *m5_down_row(device const char *pool, device const m5_slot &s,
+                                             uint row, uint rows, uint64_t stride) {
+    const uint n = rows / 8u;
+    return pool + (s.page[8u + row / n] * (uint64_t)n + row % n) * stride;
+}
+
+/* Four packed down rows, row a multiple of 4. */
+static inline device const uchar *m5_packed_rows(device const char *pool, device const m5_slot &s,
+                                                 uint row, uint rows, uint cols, uint64_t stride) {
+    const uint64_t page = rows / 8u * stride;
+    const uint size = cols / 8u + 2u * s.live, n = uint(page) / size, up_rows = cols / 8u;
+    const uint up_pages = (s.live + up_rows - 1u) / up_rows;
+    return (device const uchar *)pool + s.page[up_pages + row / 4u / n] * page + row / 4u % n * size;
+}
+
+/* m5_expert_reg_tile for a packed down matrix: the same tiles, with a zero for
+ * each column that is not there. */
+template<uint N>
+static inline void m5_expert_packed_tile(
+        constant m5_mm_args &a, device const float *x, device const char *pool,
+        device const m5_slot &s, device const uint *group,
+        device const int *list, device float *out, uint n, uint row,
+        uint first, short2 xy) {
+    constexpr uint M = 4;
+    simdgroup_float8x8 acc[M][N];
+    device const float *src[N][2];
+    uint pair[N][2];
+    bool live[N][2];
+    FOR_UNROLL (uint j = 0; j < N; j++) {
+        FOR_UNROLL (uint c = 0; c < 2; c++) {
+            const uint route = first + j * 8u + uint(xy.x) + c;
+            live[j][c] = route < n;
+            pair[j][c] = live[j][c] ? uint(list[route]) : 0u;
+            src[j][c] = x + (uint64_t)pair[j][c] * a.cols;
+        }
+        FOR_UNROLL (uint i = 0; i < M; i++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    }
+    const uint blocks = a.cols / 32u, shift = uint(xy.y) % 4u * 4u;
+    device const uchar *w[M];
+    FOR_UNROLL (uint i = 0; i < M; i++)
+        w[i] = m5_packed_rows(pool, s, row + 8u * i + uint(xy.y) / 4u * 4u, a.rows, a.cols, a.stride);
+    for (uint b = 0; b < blocks; b++) {
+        float scale[M];
+        FOR_UNROLL (uint i = 0; i < M; i++) scale[i] = ds4_metal_e8m0_to_f32(w[i][b * 4u + uint(xy.y) % 4u]);
+        FOR_UNROLL (uint k = 0; k < 4; k++) {
+            /* Column 8k + c is bit c % 4 (+ 4 in the high nibbles) of group 2 * (k % 2) + c / 4. */
+            const uint high = k / 2u * 4u;
+            const uint gx = group[b * 4u + k % 2u * 2u + uint(xy.x) / 4u];
+            const uint gy = group[b * 4u + k % 2u * 2u + uint(xy.y) / 4u];
+            const uint bx = uint(xy.x) % 4u + high, by = uint(xy.y) % 4u + high;
+            const uint at = (gx >> 8) + popcount(gx & ((1u << bx) - 1u)), next = at + (gx >> bx & 1u);
+            const bool2 there = bool2(gx >> bx & 1u, gx >> (bx + 1u) & 1u);
+            const bool here = gy >> by & 1u;
+            const uint in = (gy >> 8) + popcount(gy & ((1u << by) - 1u));
+            simdgroup_float8x8 r[N];
+            FOR_UNROLL (uint j = 0; j < N; j++) {
+                r[j].thread_elements()[0] = here ? src[j][0][in] : 0;
+                r[j].thread_elements()[1] = here ? src[j][1][in] : 0;
+            }
+            FOR_UNROLL (uint i = 0; i < M; i++) {
+                device const ushort *code = (device const ushort *)(w[i] + blocks * 4u);
+                const uint q0 = there.x ? uint(code[at]) >> shift & 15u : 0u;
+                const uint q1 = there.y ? uint(code[next]) >> shift & 15u : 0u;
+                const float2 v = scale[i] * float2(half2(m5_mxfp4_mm_values[q0], m5_mxfp4_mm_values[q1]));
+                simdgroup_float8x8 l;
+                l.thread_elements()[0] = v.x;
+                l.thread_elements()[1] = v.y;
+                FOR_UNROLL (uint j = 0; j < N; j++) simdgroup_multiply_accumulate(acc[i][j], l, r[j], acc[i][j]);
+            }
+        }
+    }
+    FOR_UNROLL (uint j = 0; j < N; j++) {
+        FOR_UNROLL (uint c = 0; c < 2; c++) {
+            if (!live[j][c]) continue;
+            device float *dst = out + (uint64_t)pair[j][c] * a.rows + row + uint(xy.y);
+            FOR_UNROLL (uint i = 0; i < M; i++) dst[8u * i] = acc[i][j].thread_elements()[c];
+        }
+    }
+}
+
+/* kernel_m5_expert_mm_reg for a paged cache */
 kernel void kernel_m5_expert_mm_paged(
         constant m5_mm_args &a,
         device const float *x, device const int *lists, device const int *counts,
         device const int *slots, device const char *pool, device float *out,
-        device const m5_up_slot *table, device const ushort *orders,
+        device const m5_slot *table, device const uint *groups,
         uint3 group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1661,16 +1742,20 @@ kernel void kernel_m5_expert_mm_paged(
     const uint n = counts[e];
     if (group.z * 16u >= n || row >= a.rows) return;
     device const int *list = lists + e * a.tokens;
-    device const m5_up_slot &s = table[slots[list[0]]];
-    device const ushort *order = s.order == UINT_MAX ? nullptr : orders + (uint64_t)s.order * a.rows;
+    device const m5_slot &s = table[slots[list[0]]];
+    const bool packed = !a.up && s.group != UINT_MAX;
+    if (a.up && row >= s.live) return;
     const short2 xy = dsv41_mma_coord(lane);
-    device const char *w = m5_up_row(pool, s, row + uint(xy.y), a.stride);
+    device const uint *columns = groups + (packed ? (uint64_t)s.group * (a.cols / 8u) : 0);
+    device const char *w = packed ? pool :
+        a.up ? m5_up_row(pool, s, row + uint(xy.y), a.rows, a.stride) :
+               m5_down_row(pool, s, row + uint(xy.y), a.rows, a.stride);
     for (uint first = group.z * 16u; first < n; first += 16u * a.tiles) {
-        if (row >= s.live) {
-            for (uint i = first; i < min(first + 16u, n); i++)
-                out[(uint64_t)list[i] * a.rows + (order[row + lane] & 0x7fff)] = 0;
-        } else if (n - first <= 8) m5_expert_reg_tile<1>(a, x, w, list, out, n, row, first, xy, order, s.live);
-        else m5_expert_reg_tile<2>(a, x, w, list, out, n, row, first, xy, order, s.live);
+        if (packed) {
+            if (n - first <= 8) m5_expert_packed_tile<1>(a, x, pool, s, columns, list, out, n, row, first, xy);
+            else m5_expert_packed_tile<2>(a, x, pool, s, columns, list, out, n, row, first, xy);
+        } else if (n - first <= 8) m5_expert_reg_tile<1>(a, x, w, list, out, n, row, first, xy);
+        else m5_expert_reg_tile<2>(a, x, w, list, out, n, row, first, xy);
     }
 }
 
@@ -1955,8 +2040,7 @@ kernel void kernel_m5_moe_up_paged(
         device const int32_t *top_idx,  /* [T][K] */
         device const char    *pool,     /* pages */
         device float         *h_out,    /* [T][K][FE] */
-        device const m5_up_slot *table,
-        device const ushort  *orders,
+        device const m5_slot *table,
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -1966,18 +2050,33 @@ kernel void kernel_m5_moe_up_paged(
     if (row0 >= args.ff_exp || k >= args.top_k || t >= args.n_tokens) return;
 
     const int32_t ei = top_idx[(uint64_t)t * args.top_k + k];
-    if (ei < 0) return;
-    device const m5_up_slot &s = table[ei];
-    float4 v = 0;
-    if (row0 < s.live)
-        v = m5_mxfp4_dot4(m5_up_row(pool, s, row0, args.row_bytes), args.row_bytes,
-                          latent + (uint64_t)t * args.latent_dim, args.latent_dim, tiisg);
+    if (ei < 0 || row0 >= table[ei].live) return;
+    const float4 v = m5_mxfp4_dot4(m5_up_row(pool, table[ei], row0, args.ff_exp, args.row_bytes), args.row_bytes,
+                                   latent + (uint64_t)t * args.latent_dim, args.latent_dim, tiisg);
     if (tiisg < 4) {
-        const uint r = row0 + tiisg;
-        const uint row = s.order == UINT_MAX ? r : orders[(uint64_t)s.order * args.ff_exp + r] & 0x7fff;
-        h_out[((uint64_t)t * args.top_k + k) * args.ff_exp + row] =
-            r < s.live ? m5_sqrelu_val(v[tiisg], args.clamp_scale) : 0;
+        h_out[((uint64_t)t * args.top_k + k) * args.ff_exp + row0 + tiisg] =
+            m5_sqrelu_val(v[tiisg], args.clamp_scale);
     }
+}
+
+/* m5_mxfp4_dot4 for four packed rows: the same sums, without the terms that are zero. */
+static inline float4 m5_packed_dot4(device const uchar *w, device const uint *group,
+                                    device const float *x, uint in_dim, ushort tiisg) {
+    const uint nb = in_dim >> 5;
+    device const ushort *code = (device const ushort *)(w + nb * 4u);
+    float4 acc = 0;
+    for (uint ib = (uint)(tiisg >> 2); ib < nb; ib += 8u) {
+        const uint g = group[ib * 4u + (tiisg & 3u)], end = (g >> 8) + popcount(g & 0xffu);
+        float4 s = 0;
+        for (uint n = g >> 8; n < end; n++) {
+            const ushort c = code[n];
+            s = fma(float4(x[n]), m5_mxfp4_unpack(ushort4(c, c >> 4, c >> 8, c >> 12) & 0xfu), s);
+        }
+        device const uchar *d = w + ib * 4u;
+        acc = fma(float4(ds4_metal_e8m0_to_f32(d[0]), ds4_metal_e8m0_to_f32(d[1]),
+                         ds4_metal_e8m0_to_f32(d[2]), ds4_metal_e8m0_to_f32(d[3])), s, acc);
+    }
+    return float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
 }
 
 /* Rows are a multiple of 4.
@@ -2005,6 +2104,49 @@ kernel void kernel_m5_moe_down_accum_mxfp4_r4(
         device const char *w = w_dn + (uint64_t)ei * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
         device const float *h = h_in + (uint64_t)(tk + sgitg) * args.ff_exp;
         y = m5_mxfp4_dot4(w, args.row_bytes, h, args.ff_exp, tiisg);
+    }
+    if (tiisg == 0) values[sgitg] = y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg < 4) {
+        float acc = 0;
+        for (uint k = 0; k < args.top_k; k++) {
+            if (top_idx[tk + k] >= 0) acc = fma(top_w[tk + k], values[k][tiisg], acc);
+        }
+        out[(uint64_t)t * args.latent_dim + row0 + tiisg] = acc;
+    }
+}
+
+/* The same for a paged cache */
+kernel void kernel_m5_moe_down_paged(
+        constant ds4_metal_args_m5_moe_down & args,
+        device const float   *h_in,    /* [T][K][FE] */
+        device const int32_t *top_idx, /* [T][K] */
+        device const float   *top_w,   /* [T][K] */
+        device const char    *pool,    /* pages */
+        device float         *out,     /* [T][LD] */
+        device const m5_slot *table,
+        device const uint    *groups,  /* [entries][FE / 8] */
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = tgpig.x * 4u, t = tgpig.y;
+    if (row0 >= args.latent_dim || t >= args.n_tokens) return;
+
+    /* Assign a SIMD group to each selected expert. Keep the final weighted
+     * sum in router order, including for SSD slots and skipped TP experts. */
+    threadgroup float4 values[16];
+    const uint tk = t * args.top_k;
+    const int ei = top_idx[tk + sgitg];
+    float4 y = 0;
+    if (ei >= 0) {
+        device const float *h = h_in + (uint64_t)(tk + sgitg) * args.ff_exp;
+        device const m5_slot &s = table[ei];
+        if (s.group == UINT_MAX)
+            y = m5_mxfp4_dot4(m5_down_row(pool, s, row0, args.latent_dim, args.row_bytes), args.row_bytes,
+                              h, args.ff_exp, tiisg);
+        else
+            y = m5_packed_dot4(m5_packed_rows(pool, s, row0, args.latent_dim, args.ff_exp, args.row_bytes),
+                               groups + (uint64_t)s.group * (args.ff_exp / 8u), h, args.ff_exp, tiisg);
     }
     if (tiisg == 0) values[sgitg] = y;
     threadgroup_barrier(mem_flags::mem_threadgroup);
