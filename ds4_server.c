@@ -10430,7 +10430,7 @@ struct server {
     int decode_pending;
     int active_generations;
     int mixed_prefill_quantum;
-    int idle_prefill_quantum;   /* V4.1: the engine's prefill cap, wide chunks while nothing generates */
+    int idle_prefill_quantum;   /* the engine's prefill cap, wide chunks while nothing generates */
     int last_prefill_slot;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -11668,6 +11668,21 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
     pthread_mutex_unlock(&s->inference_mu);
 }
 
+/* Where to stop reading a prompt to save a checkpoint: at the cold one, and
+ * every step tokens after the last stop. 0: read the rest at once. */
+static int kv_cache_next_stop(int at, int len, int cold, int step) {
+    int next = step > 0 ? at + step : len;
+    if (cold > at && cold < next) next = cold;
+    return next < len ? next : 0;
+}
+
+/* The engine reads 2,048 tokens at a time, or a multiple. Any other cut can
+ * change the last bits of the logits, so it gets no periodic checkpoints. */
+static int kv_cache_prompt_step(const server *s) {
+    const int step = ds4_kvstore_continued_step(&s->kv);
+    return step % 2048 == 0 && s->idle_prefill_quantum % 2048 == 0 ? step : 0;
+}
+
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     if (!s || !slot) return;
     kv_disk_cache *kc = &s->kv;
@@ -12357,8 +12372,6 @@ static void trace_finish(
 }
 
 typedef struct {
-    server *srv;
-    server_slot *slot;
     req_kind kind;
     int prompt_tokens;
     int cached_tokens;
@@ -12983,12 +12996,7 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     server_prefill_keepalive(p, now);
     if (is_display) return;
     double elapsed = now - p->t0;
-    if (p->seen && current == p->last_current) {
-        if (p->srv && p->slot && current > p->cached_tokens) {
-            kv_cache_maybe_store_continued(p->srv, p->slot);
-        }
-        return;
-    }
+    if (p->seen && current == p->last_current) return;
     int display_start = p->cached_tokens;
     if (display_start < 0 || display_start > p->prompt_tokens) display_start = 0;
     int display_total = p->prompt_tokens - display_start;
@@ -13025,9 +13033,6 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
                chunk_tps,
                avg_tps,
                elapsed);
-    if (p->srv && p->slot && current > p->cached_tokens) {
-        kv_cache_maybe_store_continued(p->srv, p->slot);
-    }
 }
 
 static void send_prefill_failure_response(server *s, const job *j,
@@ -13369,8 +13374,6 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                    path ? " file=" : "",
                    path ? path : "");
         server_prefill_progress rebuild_progress = {
-            .srv = s,
-            .slot = slot,
             .kind = j->req.kind,
             .prompt_tokens = sync_prompt->len,
             .cached_tokens = loaded,
@@ -13932,8 +13935,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char ctx_span[48];
     request_ctx_span(ctx_span, sizeof(ctx_span), cached, prompt_tokens);
     server_prefill_progress progress = {
-        .srv = s,
-        .slot = slot,
         .kind = j->req.kind,
         .prompt_tokens = prompt_tokens,
         .cached_tokens = cached,
@@ -14010,21 +14011,23 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {
         /* A cold checkpoint can land exactly on the continued-checkpoint
-         * frontier.  The prefill progress callback would then write the same
-         * prefix as "continued" while we are intentionally stopping there to
-         * write it as "cold".  Mark the frontier as already handled before the
-         * sync reaches it; if the cold write fails, restore the old schedule so
+         * frontier.  Mark it as already handled, so that the same prefix is not
+         * written twice; if the cold write fails, restore the old schedule so
          * a later continued write can still try. */
         suppressed_continued_last =
             kv_cache_slot_suppress_continued(s, slot, cold_store_len);
     }
 
-    if (s->kv.enabled &&
-        cold_store_len >= s->kv.opt.min_tokens &&
-        cold_store_len < prompt_for_sync->len)
+    /* Only a finished read leaves a valid session with the logits of its last
+     * token, so the prompt is read up to each checkpoint. */
+    const int step = multimodal ? 0 : kv_cache_prompt_step(s);
+    const int cold_stop = s->kv.enabled && cold_store_len >= s->kv.opt.min_tokens ?
+                          cold_store_len : 0;
+    for (int stop = cached;
+         (stop = kv_cache_next_stop(stop, prompt_for_sync->len, cold_stop, step)) != 0;)
     {
         ds4_tokens prefix = {0};
-        tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
+        tokens_copy_prefix(&prefix, prompt_for_sync, stop);
         if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
@@ -14043,7 +14046,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
             return;
         }
-        if (kv_cache_store_live_prefix(s, slot, prompt_for_sync,
+        if (stop != cold_stop) {
+            /* A checkpoint too large for the RAM tier is written to the SSD
+             * whole: do that once per prompt, for the longest one. */
+            const bool last = !kv_cache_next_stop(stop, prompt_for_sync->len, cold_stop, step);
+            if (stop >= s->kv.opt.min_tokens &&
+                (last || ds4_kvstore_ram_fits(&s->kv, ds4_session_payload_bytes(slot->session))) &&
+                kv_cache_store_live_prefix(s, slot, prompt_for_sync, stop, "continued"))
+                kv_cache_slot_note_store(slot, stop);
+        } else if (kv_cache_store_live_prefix(s, slot, prompt_for_sync,
                                        cold_store_len, "cold")) {
             kv_cache_slot_note_store(slot, cold_store_len);
             suppressed_continued_last = -1;
@@ -22235,6 +22246,50 @@ static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 30000) == 30000);
 }
 
+/* The stops of a prompt of len tokens, cached of them already read. */
+static void test_kv_stops(int cached, int len, int cold, int step, const int *want) {
+    int stop = cached;
+    do {
+        stop = kv_cache_next_stop(stop, len, cold, step);
+        if (stop != *want) fprintf(stderr, "ds4-test: prompt %d..%d: stop at %d, expected %d\n", cached, len, stop, *want);
+        TEST_ASSERT(stop == *want);
+        if (stop != *want) return;
+        want++;
+    } while (stop != 0);
+}
+
+static void test_kv_cache_prompt_stops(void) {
+    test_kv_stops(0, 26874, 26624, 10240, (int[]){10240, 20480, 26624, 0});
+    /* No cold checkpoint: resumed prompts, and those over its limit. */
+    test_kv_stops(0, 40000, 0, 10240, (int[]){10240, 20480, 30720, 0});
+    test_kv_stops(20480, 26874, 0, 10240, (int[]){0});
+    /* From any other length the engine still reads whole chunks. */
+    test_kv_stops(0, 31000, 9437, 10240, (int[]){9437, 19677, 29917, 0});
+    test_kv_stops(9437, 31000, 0, 10240, (int[]){19677, 29917, 0});
+    /* A cold checkpoint on an interval, at the end and after it. */
+    test_kv_stops(0, 21000, 10240, 10240, (int[]){10240, 20480, 0});
+    test_kv_stops(0, 10240, 10240, 10240, (int[]){0});
+    test_kv_stops(0, 9000, 0, 10240, (int[]){0});
+    /* Periodic checkpoints off, as with images. */
+    test_kv_stops(0, 26874, 26624, 0, (int[]){26624, 0});
+    test_kv_stops(0, 26874, 0, 0, (int[]){0});
+
+    server s = {.idle_prefill_quantum = 4096};
+    s.kv.enabled = true;
+    s.kv.opt = kv_cache_default_options();
+    TEST_ASSERT(kv_cache_prompt_step(&s) == 10240);
+    s.kv.opt.continued_interval_tokens = 16384;
+    TEST_ASSERT(kv_cache_prompt_step(&s) == 16384);
+    s.idle_prefill_quantum = 1000;                      /* cuts between chunks */
+    TEST_ASSERT(kv_cache_prompt_step(&s) == 0);
+    s.idle_prefill_quantum = 2048;
+    s.kv.opt.boundary_align_tokens = 0;
+    s.kv.opt.continued_interval_tokens = 10000;
+    TEST_ASSERT(kv_cache_prompt_step(&s) == 0);
+    s.kv.opt.continued_interval_tokens = 0;
+    TEST_ASSERT(kv_cache_prompt_step(&s) == 0);
+}
+
 static void test_kv_cache_cold_store_suppresses_duplicate_continued_boundary(void) {
     kv_disk_cache kc = {0};
     kc.enabled = true;
@@ -23795,6 +23850,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_chat_anchor_uses_last_user_before_assistant();
     test_kv_cache_chat_anchor_ignores_multiturn_tail();
     test_kv_cache_continued_uses_aligned_frontiers();
+    test_kv_cache_prompt_stops();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
     test_sha1_bytes_hex_matches_known_vector();

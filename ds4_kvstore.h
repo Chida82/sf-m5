@@ -126,6 +126,8 @@ bool ds4_kvstore_parse_space(const char *s, uint64_t *bytes);
 /* Keep new checkpoints in up to `bytes` of RAM and write one to disk only when
  * it is reused.  Call after open; kc must not move until close. */
 bool ds4_kvstore_enable_ram(ds4_kvstore *kc, uint64_t bytes);
+/* False when a checkpoint of this size would go straight to disk instead. */
+bool ds4_kvstore_ram_fits(const ds4_kvstore *kc, uint64_t bytes);
 /* Forget the checkpoint stored, or about to be stored, at path. */
 bool ds4_kvstore_discard(ds4_kvstore *kc, const char *path);
 void ds4_kvstore_close(ds4_kvstore *kc);
@@ -151,6 +153,7 @@ int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
                                 const ds4_tokens *prompt,
                                 int user_token_id,
                                 int assistant_token_id);
+int ds4_kvstore_continued_step(const ds4_kvstore *kc);
 int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens);
 void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens);
 int ds4_kvstore_suppress_continued_store(ds4_kvstore *kc, int tokens);

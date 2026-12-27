@@ -359,6 +359,18 @@ static void test_kvstore_ram_tier(void) {
     }
     ds4_kvstore_close(&kc);
     TEST_ASSERT(test_kv_files(dir) == 10);
+
+    /* Of the periodic checkpoints of one text only the longest is written. */
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
+    TEST_ASSERT(ds4_kvstore_ram_fits(&kc, UINT64_MAX));
+    TEST_ASSERT(ds4_kvstore_enable_ram(&kc, 4 * file_size));
+    TEST_ASSERT(ds4_kvstore_ram_fits(&kc, 2 * file_size) && !ds4_kvstore_ram_fits(&kc, 2 * file_size + 1));
+    free(test_kv_store(&kc, e, s, "one long", "continued"));
+    free(test_kv_store(&kc, e, s, "one long prompt", "continued"));
+    free(test_kv_store(&kc, e, s, "another", "continued"));
+    TEST_ASSERT(test_kv_files(dir) == 10);
+    ds4_kvstore_close(&kc);
+    TEST_ASSERT(test_kv_files(dir) == 12);
     TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
     for (int i = 0; i < 8; i++)
         TEST_ASSERT(key[i] && (test_kv_load(&kc, e, s, key[i]) > 0) == (i != 2 && i != 3));

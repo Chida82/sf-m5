@@ -666,7 +666,8 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
  *
  * Most checkpoints are never read again, and writing them wears the SSD for
  * nothing.  An entry here is the exact content of the .kv file it would become:
- * the first reuse writes that file, and an entry nobody reused is dropped.
+ * the first reuse writes that file, and an entry nobody reused is dropped,
+ * unless it is long and no longer checkpoint continues it.
  *
  * Callers already serialize the calls on one store.  The writer thread shares
  * only the entry list and the entry states, under mu.  It never frees an entry:
@@ -685,6 +686,7 @@ typedef struct {
     kv_ram_state state;
     bool discard;
     bool failed;
+    bool superseded;     /* periodic, and a longer checkpoint continues it */
 } kv_ram_entry;
 
 struct ds4_kvstore_ram {
@@ -798,11 +800,30 @@ static bool kv_ram_queue(ds4_kvstore *kc, kv_ram_entry *m) {
     return true;
 }
 
+/* Whether an entry that leaves the tier goes to disk. */
+static bool kv_ram_worth_disk(const ds4_kvstore *kc, const kv_ram_entry *m) {
+    return m->e.hits > 0 || (!m->superseded && (int)m->e.tokens >= kc->opt.ram_keep_tokens);
+}
+
+bool ds4_kvstore_ram_fits(const ds4_kvstore *kc, uint64_t bytes) {
+    return !kc->ram || bytes <= kc->ram->budget / 2;
+}
+
+/* incoming was just stored, in RAM or on disk. */
+static void kv_ram_supersede(ds4_kvstore *kc, const ds4_kvstore_eviction_context *incoming) {
+    struct ds4_kvstore_ram *r = kc->ram;
+    if (!r) return;
+    pthread_mutex_lock(&r->mu);
+    for (int i = 0; i < r->len; i++)
+        if (kv_cache_incoming_supersedes_continued(&r->v[i]->e, incoming)) r->v[i]->superseded = true;
+    pthread_mutex_unlock(&r->mu);
+}
+
 /* False when the checkpoint has to go straight to disk: it would fill more than
  * half of the tier, or the space it needs is still being written out. */
 static bool kv_ram_make_room(ds4_kvstore *kc, uint64_t need) {
     struct ds4_kvstore_ram *r = kc->ram;
-    if (!r || need > r->budget / 2) return false;
+    if (!r || !ds4_kvstore_ram_fits(kc, need)) return false;
     pthread_mutex_lock(&r->mu);
     kv_ram_reap(r);
     uint64_t leaving = 0;
@@ -812,8 +833,7 @@ static bool kv_ram_make_room(ds4_kvstore *kc, uint64_t need) {
         kv_ram_entry *m = r->v[i];
         if (m->state != KV_RAM_IDLE) {
             i++;
-        } else if ((m->e.hits > 0 || (int)m->e.tokens >= kc->opt.ram_keep_tokens) &&
-                   kv_ram_queue(kc, m)) {
+        } else if (kv_ram_worth_disk(kc, m) && kv_ram_queue(kc, m)) {
             leaving += m->e.file_size;
             i++;
         } else {
@@ -965,8 +985,7 @@ static void kv_ram_close(ds4_kvstore *kc) {
     if (!r) return;
     pthread_mutex_lock(&r->mu);
     for (int i = 0; i < r->len; i++)
-        if (r->v[i]->e.hits > 0 || (int)r->v[i]->e.tokens >= kc->opt.ram_keep_tokens)
-            (void)kv_ram_queue(kc, r->v[i]);
+        if (kv_ram_worth_disk(kc, r->v[i])) (void)kv_ram_queue(kc, r->v[i]);
     r->stop = true;
     pthread_cond_signal(&r->cv);
     pthread_mutex_unlock(&r->mu);
@@ -1079,7 +1098,7 @@ int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
     return last_user >= kc->opt.min_tokens ? last_user : -1;
 }
 
-static int kv_cache_continued_step(const ds4_kvstore *kc) {
+int ds4_kvstore_continued_step(const ds4_kvstore *kc) {
     if (!kc->enabled || kc->opt.continued_interval_tokens <= 0) return 0;
     int step = kc->opt.continued_interval_tokens;
     const int align = kc->opt.boundary_align_tokens;
@@ -1091,7 +1110,7 @@ static int kv_cache_continued_step(const ds4_kvstore *kc) {
 }
 
 int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
-    const int step = kv_cache_continued_step(kc);
+    const int step = ds4_kvstore_continued_step(kc);
     if (step <= 0) return 0;
     if (live_tokens < kc->opt.min_tokens) return 0;
     if (live_tokens % step != 0) return 0;
@@ -1486,6 +1505,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     } else if (ok) {
         (void)kv_ram_forget(kc, path); /* or its copy would be written again */
     }
+    if (ok) kv_ram_supersede(kc, &incoming);
     const double save_ms = (kv_now_sec() - save_t0) * 1000.0;
     if (!ok) {
         if (final_size_over_budget) {

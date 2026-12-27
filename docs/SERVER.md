@@ -111,6 +111,16 @@ and have to leave RAM, or when they are too large for it. The live conversation
 is still saved at shutdown; other short checkpoints not reused by then are
 lost. The space is taken as it fills, from the same memory the GPU uses.
 
+While it reads a long prompt the server also saves a checkpoint every 10,240
+tokens (`--kv-cache-continued-interval-tokens`, rounded up to the alignment), so
+a prompt that changes near its end restarts from the last checkpoint before the
+change. With `--ssd-streaming` use 16384: Flash reads 8,192 tokens at a time and
+other intervals slow the first reading. Prompts with images, and engines started
+with a `--prefill-chunk` that is not a multiple of 2,048, get none. With
+`--kv-ram-space`, a checkpoint that a longer one continues leaves RAM without
+being written, and of those larger than half the space only the last one of the
+prompt is saved.
+
 When the disk budget is full, the checkpoint with the lowest score is deleted:
 `(reuses + 1) * tokens^0.9 / size`, halved every 6 hours since its last use.
 Checkpoints taken in the middle of a conversation count half of the others.
