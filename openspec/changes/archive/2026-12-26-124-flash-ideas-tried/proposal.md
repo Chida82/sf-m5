@@ -69,8 +69,22 @@ on 2026-12-26 and 27, tokens/s on code:
   it needs 216 GB free.
 - **A smaller KV cache in half precision (#1443)**. It changes the output bits,
   which this child does not allow.
-- **Flash in 2 bits, "trellis"**, published upstream on 2026-12-26: 144 GB instead
-  of 243, so many more experts would fit in RAM. Upstream reports the same next
-  token as MXFP4 85% of the time in English and 79% in Italian. That is a choice
-  of quality, for the owner. The code to read it came with the 859d538 sync;
-  the file was not downloaded.
+
+## Flash in 2 bits, "trellis" (`flash-tq2`): tried on 2026-12-27, not taken
+
+133.75 GiB instead of 226.32. Against the 4-bit file with change `128`, 70 GB of
+experts, on this Mac:
+
+| | 4 bits | 2 bits |
+|---|---:|---:|
+| Experts in RAM | 7,378 | 11,650 |
+| Code, `--mtp`, 400 tokens, two runs each | 23.7 tokens/s | 26.8 (+13%) |
+| Italian, the same | 23.2 | 24.8 (+7%) |
+| Prompt of 8,192 tokens (one run / two) | 328 | 279 (-15%) |
+| Mean NLL, unseen code, 1,197 tokens | 1.195 | 1.246 |
+| Unseen English, 643 tokens | 2.338 | 2.435 |
+| Unseen Italian, 450 tokens | 1.494 | 1.735 |
+
+Lower NLL is better: Italian loses the most. The 2-bit tables have no zero, so
+the columns that are empty in the original hold small random values. Putting the
+zeros back was being tried when the owner decided not to work on 2 bits.

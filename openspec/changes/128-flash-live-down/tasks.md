@@ -34,4 +34,4 @@ Every run needs the GPU and the SSD free of other work.
       *51 PASS and one SKIP (NumPy) in `test-mistral5`.*
 - [ ] 4.2 Run the parity oracle once at the end of this round, not here (owner's rule: few long parity runs)
 - [x] 4.3 Update the README, `docs/SSD_STREAMING.md` and the comments of `sfctl/sf-m5.conf`; do not update the installed service (owner, 2026-12-27: only when this round of analysis is over)
-- [ ] 4.4 Delete the file of `118`, 11.5 GB, once nothing uses it
+- [x] 4.4 Delete the file of `118`, 11.5 GB, once nothing uses it
