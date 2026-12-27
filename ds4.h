@@ -226,6 +226,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 /* sf-ablate(cuda): ds4_engine_create_with_gpu_config removed; Metal opens through ds4_engine_open. */
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
+/* Write the file of live expert rows that --ssd-streaming uses if it is there. */
+int ds4_engine_write_live_experts(ds4_engine *e);
 int ds4_engine_vocab_size(ds4_engine *e);
 uint32_t ds4_engine_prefill_chunk(ds4_engine *e);
 const char *ds4_engine_model_name(ds4_engine *e);

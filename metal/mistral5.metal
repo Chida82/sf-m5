@@ -1565,7 +1565,7 @@ template<uint N>
 static inline void m5_expert_reg_tile(
         constant m5_mm_args &a, device const float *x, device const char *w,
         device const int *list, device float *out, uint n, uint row,
-        uint first, short2 xy) {
+        uint first, short2 xy, device const ushort *order = nullptr, uint live_rows = UINT_MAX) {
     constexpr uint M = 4;
     simdgroup_float8x8 acc[M][N];
     device const float *src[N][2];
@@ -1604,7 +1604,12 @@ static inline void m5_expert_reg_tile(
             device float *dst = out + (uint64_t)pair[j][c] * a.rows + row + uint(xy.y);
             FOR_UNROLL (uint i = 0; i < M; i++) {
                 const float y = acc[i][j].thread_elements()[c];
-                dst[8u * i] = a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
+                const float v = a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
+                if (!order) dst[8u * i] = v;
+                else {
+                    const uint r = row + uint(xy.y) + 8u * i;
+                    out[(uint64_t)pair[j][c] * a.rows + (order[r] & 0x7fff)] = r < live_rows ? v : 0;
+                }
             }
         }
     }
@@ -1630,6 +1635,42 @@ kernel void kernel_m5_expert_mm_reg(
     for (uint first = group.z * 16u; first < n; first += 16u * a.tiles) {
         if (n - first <= 8) m5_expert_reg_tile<1>(a, x, w, list, out, n, row, first, xy);
         else m5_expert_reg_tile<2>(a, x, w, list, out, n, row, first, xy);
+    }
+}
+
+/* Where the up rows of a cache slot are (118): pages of 1,024 rows, the live
+ * rows of the expert first. order is the expert's list of row numbers, or
+ * UINT_MAX if every row is there, in the GGUF's order. */
+#define M5_UP_PAGE 1024u
+struct m5_up_slot { uint page[8], live, order; };
+
+static inline device const char *m5_up_row(device const char *pool, device const m5_up_slot &s, uint row, uint stride) {
+    return pool + ((uint64_t)s.page[row / M5_UP_PAGE] * M5_UP_PAGE + row % M5_UP_PAGE) * stride;
+}
+
+/* kernel_m5_expert_mm_reg for the up matrices of a paged cache */
+kernel void kernel_m5_expert_mm_paged(
+        constant m5_mm_args &a,
+        device const float *x, device const int *lists, device const int *counts,
+        device const int *slots, device const char *pool, device float *out,
+        device const m5_up_slot *table, device const ushort *orders,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint e = group.y, row = (group.x * 4u + sg) * 32u;
+    const uint n = counts[e];
+    if (group.z * 16u >= n || row >= a.rows) return;
+    device const int *list = lists + e * a.tokens;
+    device const m5_up_slot &s = table[slots[list[0]]];
+    device const ushort *order = s.order == UINT_MAX ? nullptr : orders + (uint64_t)s.order * a.rows;
+    const short2 xy = dsv41_mma_coord(lane);
+    device const char *w = m5_up_row(pool, s, row + uint(xy.y), a.stride);
+    for (uint first = group.z * 16u; first < n; first += 16u * a.tiles) {
+        if (row >= s.live) {
+            for (uint i = first; i < min(first + 16u, n); i++)
+                out[(uint64_t)list[i] * a.rows + (order[row + lane] & 0x7fff)] = 0;
+        } else if (n - first <= 8) m5_expert_reg_tile<1>(a, x, w, list, out, n, row, first, xy, order, s.live);
+        else m5_expert_reg_tile<2>(a, x, w, list, out, n, row, first, xy, order, s.live);
     }
 }
 
@@ -1904,6 +1945,38 @@ kernel void kernel_m5_moe_up_sqrelu_mxfp4_r4(
     if (tiisg < 4) {
         h_out[((uint64_t)t * args.top_k + k) * args.ff_exp + row0 + tiisg] =
             m5_sqrelu_val(v[tiisg], args.clamp_scale);
+    }
+}
+
+/* The same for a paged cache */
+kernel void kernel_m5_moe_up_paged(
+        constant ds4_metal_args_m5_moe_up & args,
+        device const float   *latent,   /* [T][LD] */
+        device const int32_t *top_idx,  /* [T][K] */
+        device const char    *pool,     /* pages */
+        device float         *h_out,    /* [T][K][FE] */
+        device const m5_up_slot *table,
+        device const ushort  *orders,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig.x * 4u + (uint)sgitg) * 4u;
+    const uint k = tgpig.y;
+    const uint t = tgpig.z;
+    if (row0 >= args.ff_exp || k >= args.top_k || t >= args.n_tokens) return;
+
+    const int32_t ei = top_idx[(uint64_t)t * args.top_k + k];
+    if (ei < 0) return;
+    device const m5_up_slot &s = table[ei];
+    float4 v = 0;
+    if (row0 < s.live)
+        v = m5_mxfp4_dot4(m5_up_row(pool, s, row0, args.row_bytes), args.row_bytes,
+                          latent + (uint64_t)t * args.latent_dim, args.latent_dim, tiisg);
+    if (tiisg < 4) {
+        const uint r = row0 + tiisg;
+        const uint row = s.order == UINT_MAX ? r : orders[(uint64_t)s.order * args.ff_exp + r] & 0x7fff;
+        h_out[((uint64_t)t * args.top_k + k) * args.ff_exp + row] =
+            r < s.live ? m5_sqrelu_val(v[tiisg], args.clamp_scale) : 0;
     }
 }
 

@@ -2327,6 +2327,11 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
         const void *model_map, uint64_t model_size, uint64_t w_dn_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t ff_exp, uint32_t latent_dim);
+int ds4_gpu_m5_up_paged_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *pool, const ds4_gpu_tensor *table, const ds4_gpu_tensor *orders,
+        uint32_t ne, uint32_t tokens, uint32_t top_k, uint32_t cols, uint32_t rows, float clamp);
 int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,

@@ -94,6 +94,7 @@ typedef struct {
     cli_generation_options gen;
     char *prompt_owned;
     bool inspect;
+    bool write_live_experts;
 } cli_config;
 
 static volatile sig_atomic_t cli_interrupted;
@@ -2193,6 +2194,8 @@ static cli_config parse_options(int argc, char **argv) {
             exit(2);
         } else if (!strcmp(arg, "--inspect")) {
             c.inspect = true;
+        } else if (!strcmp(arg, "--write-live-experts")) {
+            c.inspect = c.write_live_experts = true;
         } else if (!strcmp(arg, "--warm-weights")) {
             c.engine.warm_weights = true;
         } else if (!strcmp(arg, "--server")) {
@@ -2365,7 +2368,9 @@ int main(int argc, char **argv) {
         cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
     }
     int rc = 0;
-    if (cfg.inspect) {
+    if (cfg.write_live_experts) {
+        rc = ds4_engine_write_live_experts(engine);
+    } else if (cfg.inspect) {
         ds4_engine_summary(engine);
     /* sf-ablate(imatrix): imatrix collection ran the DeepSeek V4 graph; Mistral 5 has no collector. */
     } else if (cfg.gen.perplexity_file_path) {
