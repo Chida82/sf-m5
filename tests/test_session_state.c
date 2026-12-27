@@ -382,7 +382,7 @@ static void test_m5_read_ahead(void) {
     /* The router takes 0, 3 and 5 as guessed, 12 instead of 9. */
     const int32_t real[2 * K] = {3, 0, 12, 5, 5, 3, 0, 12};
     memcpy(g.ssd_top_idx_host, real, sizeof(real));
-    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 2, NULL, NULL, NULL, false));
+    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 2, NULL, NULL, NULL, false, NULL));
     assert(g.ssd_useful == 2 && g.ssd_misses == 1);
     const uint8_t *u = ds4_gpu_tensor_contents(g.ssd_up_pool), *d = ds4_gpu_tensor_contents(g.ssd_dn_pool);
     for (int i = 0; i < 2 * K; i++) {
@@ -402,9 +402,9 @@ static void test_m5_read_ahead(void) {
     m5_ssd_early_start(&g, &m, &l, 1, 1);
     assert(m5_ssd_early_find(&g, 1, 3));
     up.abs_offset = 0;
-    assert(!m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false));
+    assert(!m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false, NULL));
     assert(g.ssd_layer_slot[NE + 3] < 0);
-    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false));
+    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false, NULL));
     assert(u[g.ssd_layer_slot[NE + 3] * UP] == 3);
     assert(m5_ssd_early_end(&g, false));
 
@@ -414,6 +414,91 @@ static void test_m5_read_ahead(void) {
     g_ds4_m5 = cfg;
     g_ds4_shape = saved;
     puts("m5 decode read-ahead: ok");
+}
+
+/* A prompt chunk computes the experts in RAM while the others are read: the
+ * result must be that of one group, also after a read that fails. */
+static void test_m5_ram_first(void) {
+    enum { SLOTS = 32, NE = 16, K = 4, T = 64, D = 256, BYTES = D * (D / 32 * 17), OUT = T * K * D * 4 };
+    const ds4_shape saved = g_ds4_shape;
+    const ds4_mistral5_cfg cfg = g_ds4_m5;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    g_ds4_shape.n_ff_exp = g_ds4_m5.expert_latent_dim = D;
+    g_ds4_m5.sqrelu_clamp = 100;
+    assert(DS4_N_EXPERT == NE && DS4_N_EXPERT_USED == K && ds4_gpu_init());
+
+    srand(112);
+    uint8_t *disk = xmalloc(2 * NE * BYTES);
+    for (int i = 0; i < 2 * NE * BYTES; i++) disk[i] = 0x70 | (rand() >> 8 & 15); /* no NaN scale */
+    FILE *f = tmpfile();
+    assert(f && fwrite(disk, 2 * NE * BYTES, 1, f) == 1 && fflush(f) == 0);
+    ds4_tensor up = {.type = DS4_TENSOR_MXFP4}, down = {.type = DS4_TENSOR_MXFP4, .abs_offset = NE * BYTES};
+    const ds4_layer_weights l = {.ffn_up_exps = &up, .ffn_down_exps = &down};
+
+    ds4_m5_gpu_graph g = {.ssd_streaming = true, .ssd_direct_ptr = true, .ssd_direct_fd = -1,
+        .ssd_fd = fileno(f), .ssd_n_slots = SLOTS, .ssd_up_exp_bytes = BYTES, .ssd_dn_exp_bytes = BYTES,
+        .ssd_lru_head = -1, .ssd_lru_tail = -1};
+    g.ssd_up_pool = ds4_gpu_tensor_alloc(SLOTS * BYTES);
+    g.ssd_dn_pool = ds4_gpu_tensor_alloc(SLOTS * BYTES);
+    g.ssd_slots_gpu = ds4_gpu_tensor_alloc(T * K * 4);
+    g.ssd_split_counts = ds4_gpu_tensor_alloc(2 * NE * 4);
+    g.top_idx = ds4_gpu_tensor_alloc(T * K * 4);
+    g.latent = ds4_gpu_tensor_alloc(T * D * 4);
+    g.router_logits = ds4_gpu_tensor_alloc(NE * T * 4);
+    g.rx = ds4_gpu_tensor_alloc(NE * 4);
+    g.moe_h = ds4_gpu_tensor_alloc(OUT);
+    g.ffn_h = ds4_gpu_tensor_alloc(OUT);
+    g.ssd_slot_key = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_slot_lru = xcalloc(SLOTS, sizeof(uint64_t));
+    g.ssd_lru_prev = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_lru_next = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_layer_slot = xmalloc(NE * sizeof(int32_t));
+    g.ssd_top_idx_host = ds4_gpu_tensor_contents(g.top_idx);
+    g.ssd_slots_host = xmalloc(T * K * sizeof(int32_t));
+    g.ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g.ssd_early));
+    for (int i = 0; i < SLOTS; i++) g.ssd_slot_key[i] = -1;
+    for (int i = 0; i < NE; i++) g.ssd_layer_slot[i] = -1;
+    for (int i = 0; i < T * K; i++) g.ssd_top_idx_host[i] = (i / K * 3 + i % K * (1 + i / K % 5)) % NE;
+    float *x = ds4_gpu_tensor_contents(g.latent);
+    for (int i = 0; i < T * D; i++) x[i] = (float)(rand() % 2001 - 1000) / 500;
+
+    /* Everything is missing, nothing is, half is, half is but a read fails, and again. */
+    uint8_t *want = xmalloc(OUT), *pool = ds4_gpu_tensor_contents(g.ssd_up_pool);
+    for (int run = 0; run < 5; run++) {
+        for (int e = 1; run >= 2 && run <= 3 && e < NE; e += 2) {
+            const int32_t s = g.ssd_layer_slot[e];
+            memset(pool + s * BYTES, 0xff, BYTES);
+            g.ssd_layer_slot[e] = g.ssd_slot_key[s] = -1;
+        }
+        bool split = false;
+        const uint64_t misses = g.ssd_misses;
+        memset(ds4_gpu_tensor_contents(g.ffn_h), 0, OUT);
+        down.abs_offset = run == 3 ? 1u << 30 : NE * BYTES;
+        assert(ds4_gpu_begin_commands());
+        const bool ok = m5_ssd_prepare_layer_from_host(&g, &l, 0, T, NULL, NULL, NULL, false, &split);
+        assert(ok == (run != 3) && split == (run >= 2));
+        assert(g.ssd_misses - misses == (run == 0 ? NE : run == 1 ? 0 : NE / 2));
+        ds4_gpu_tensor *rest = ds4_gpu_tensor_view(g.ssd_split_counts, NE * 4, NE * 4);
+        if (ok && !split) assert(ds4_gpu_qwen4_moe_build_lists_tensor(g.router_logits, g.rx, g.top_idx, T, K, NE, T));
+        if (ok) assert(m5_grouped_experts(&g, NULL, &l, split ? rest : g.rx, T));
+        ds4_gpu_tensor_free(rest);
+        assert(ds4_gpu_end_commands());
+        if (run == 0) memcpy(want, ds4_gpu_tensor_contents(g.ffn_h), OUT);
+        else if (ok) assert(!memcmp(want, ds4_gpu_tensor_contents(g.ffn_h), OUT));
+    }
+    bool zero = true;
+    for (int i = 0; i < T * K * D; i++) zero &= ((float *)want)[i] == 0;
+    assert(!zero);
+
+    free(want);
+    free(disk);
+    fclose(f);
+    g.ssd_top_idx_host = NULL; /* the tensor's own memory */
+    m5_graph_free(&g);
+    ds4_gpu_cleanup();
+    g_ds4_m5 = cfg;
+    g_ds4_shape = saved;
+    puts("m5 experts in RAM first: ok");
 }
 #endif
 /* The image encoder's threaded product must give the bits of the reference. */
@@ -457,6 +542,7 @@ int main(void) {
 #ifndef DS4_NO_GPU
     test_m5_greedy_scores();
     test_m5_read_ahead();
+    test_m5_ram_first();
 #endif
     test_payload_tokens();
     puts("session state tests: ok");
