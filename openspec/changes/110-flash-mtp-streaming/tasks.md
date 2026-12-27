@@ -4,7 +4,8 @@ Every run needs the GPU and the SSD free of other work.
 
 ## 1. Measure, no code to land
 
-- [ ] 1.1 Decode with and without `--mtp`, at the service's expert cache, greedy and at its sampling, on code, English prose, Italian prose and a prompt over 7,000 tokens, 512 tokens and at least three seeds each; verify speed and acceptance are in `proposal.md`
+- [x] 1.1 Decode with and without `--mtp`, at the service's expert cache, greedy and at its sampling, on code, English prose, Italian prose and a prompt over 7,000 tokens, 512 tokens and at least three seeds each; verify speed and acceptance are in `proposal.md`
+      *400 tokens instead of 512.*
 - [ ] 1.2 With the probe, log probability, outcome, draft time and check time of every cycle in 1.1; verify the break-even acceptance at the service's cache is in `proposal.md`
 - [ ] 1.3 Replay the log with every threshold; verify the table of tokens/s by threshold is in `proposal.md`
 
@@ -25,5 +26,6 @@ Every run needs the GPU and the SSD free of other work.
 ## 4. Service
 
 - [ ] 4.1 Repeat 1.1 on the final build; keep `--mtp` for `m5-flash` if it is faster at the service's sampling, otherwise move it to the Nano variants; verify `tests/test_sfctl.sh` passes
+      *Measured before steps 1 and 2: `--mtp` stays.*
 - [ ] 4.2 Update the README Flash table and its MTP paragraph; verify the figures come from the landed build
 - [ ] 4.3 Run the parity oracle from the orchestrator, plain and `--mtp`; verify every prompt is identical to upstream

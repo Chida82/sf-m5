@@ -2,6 +2,19 @@
 
 Takes upstream PR #1486 (`75b3af81`), open on 2026-12-26.
 
+## Result (2026-12-27, built)
+
+Greedy, switch off and on in mirrored order, tokens/s, same texts and same full
+logits:
+
+| | Off | On | |
+|---|---:|---:|---:|
+| Nano, 1,500 tokens of context | 76.7 | 77.3 | +0.7% |
+| Nano `--mtp`, 1,500 | 93.7 | 95.9 | +2.3% |
+| Nano, 12,000 | 62.6 | 63.7 | +1.8% |
+| Nano `--mtp`, 12,000 | 78.7 | 81.9 | +4.1% |
+| Flash `--mtp`, 1,500 | 14.68 | 14.78 | +0.6% |
+
 ## Why
 
 While an answer is generated, the GPU multiplies the weights of each chosen

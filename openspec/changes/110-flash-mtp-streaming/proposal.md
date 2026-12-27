@@ -3,6 +3,26 @@
 After `108-flash-expert-cache-budget`: more experts in RAM change what a cycle
 costs.
 
+## Step 0, measured on 2026-12-27
+
+After `108`, `112` and `120`, on the server with the options of `m5-flash` and
+its sampling (temperature 1.0, exact sampling). Answers of 400 tokens, tokens/s,
+mean of three seeds, and one greedy:
+
+| | Plain | `--mtp` | | Plain, greedy | `--mtp`, greedy |
+|---|---:|---:|---:|---:|---:|
+| Code | 15.98 | 17.59 | +10% | 16.1 | 17.2 |
+| English prose | 17.28 | 18.03 | +4% | 17.7 | 17.5 |
+| Italian prose | 16.77 | 17.05 | +2% | 17.0 | 18.0 |
+| After a prompt of 7,000 tokens | 14.18 | 14.69 | +4% | 14.5 | 15.4 |
+
+67.5% of the drafts were accepted. **`--mtp` no longer slows Flash down, so the
+service keeps it** (step 3). The figures below are from before those changes.
+
+One run of the server per side, not in mirrored order. The probe of each cycle
+(tasks 1.2 and 1.3) was not written: step 2 needs it, and step 2 is not worth
+asking for now that `--mtp` gains.
+
 ## Why
 
 MTP drafts one token, then checks it by running two rows instead of one. On
