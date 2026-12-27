@@ -418,8 +418,9 @@ static void test_m5_read_ahead(void) {
 
 /* A cache that keeps only the live weights, in pages, against a plain cache with
  * every expert in RAM: same bits for one row, two rows and a prompt, while the
- * experts take each other's pages, and after a read that fails. */
-static void test_m5_paged_cache(void) {
+ * experts take each other's pages, and after a read that fails. The live weights
+ * are in a file of their own, or at the end of a GGUF without those experts. */
+static void test_m5_paged_cache(bool single_file) {
     enum { NE = 16, K = 4, T = 32, LD = 256, FE = 2048, ROW = LD / 32 * 17, BANK = FE * ROW, SLOTS = 12, PAGES = 100 };
     assert(BANK == LD * (FE / 32 * 17));
     const ds4_shape saved = g_ds4_shape;
@@ -477,7 +478,13 @@ static void test_m5_paged_cache(void) {
         for (int i = 0; i < NE; i++) g[j].ssd_layer_slot[i] = -1;
     }
     ds4_m5_gpu_graph *p = &g[1];
-    p->live_fd = dup(fileno(live));
+    const uint32_t whole = single_file ? NE / 4 * 3 : NE;
+    if (single_file) {
+        for (int e = 0; e < 2 * NE; e++) assert(e % 4 == 0 || fwrite(disk + e * BANK, BANK, 1, live) == 1);
+        p->live_base = 2 * whole * BANK;
+        p->ssd_fd = fileno(live);
+    }
+    p->live_fd = single_file ? fileno(live) : dup(fileno(live));
     p->live_index = xmalloc(NE * sizeof(int32_t));
     p->live_entry = xcalloc(NE / 4, sizeof(*p->live_entry));
     p->live_group = ds4_gpu_tensor_alloc(NE / 4 * (FE / 8) * sizeof(uint32_t));
@@ -499,13 +506,14 @@ static void test_m5_paged_cache(void) {
         *a = (m5_live_entry){.key = e, .live = n, .offset = at};
         for (uint32_t r = 0; r < n; r++) assert(fwrite(disk + e * BANK + order[r] * ROW, ROW, 1, live) == 1);
         assert(m5_live_pack(weights, LD, FE, order, n, packed, false) && m5_live_pack(weights, LD, FE, order, n, packed, true));
-        assert(fseek(live, (long)m5_live_down(a, ROW), SEEK_SET) == 0);
+        assert(fseek(live, (long)(p->live_base + m5_live_down(a, ROW)), SEEK_SET) == 0);
         assert(fwrite(packed, LD / 4 * m5_live_stride(FE, n), 1, live) == 1);
-        at = (uint64_t)(ftell(live) + M5_LIVE_ALIGN - 1) / M5_LIVE_ALIGN * M5_LIVE_ALIGN;
-        assert(fseek(live, (long)at, SEEK_SET) == 0);
+        at = (ftell(live) - p->live_base + M5_LIVE_ALIGN - 1) / M5_LIVE_ALIGN * M5_LIVE_ALIGN;
+        assert(fseek(live, (long)(p->live_base + at), SEEK_SET) == 0);
         if (n) { packed[FE / 8] ^= 1; assert(!m5_live_pack(weights, LD, FE, order, n, packed, true)); }
     }
     free(packed);
+    m5_live_places(p->live_index, 1, NE, single_file);
     assert(fflush(live) == 0);
 
     for (int i = 0; i < T * LD; i++) {
@@ -524,6 +532,7 @@ static void test_m5_paged_cache(void) {
                 const bool broken = j && fail && !again;
                 bool up_done = false, ok;
                 up.abs_offset = broken ? 1u << 30 : 0;
+                down.abs_offset = (j ? whole : NE) * BANK;
                 /* Whatever the last experts left there, NaN included, must not show. */
                 memset(ds4_gpu_tensor_contents(g[j].moe_h), 0xff, T * K * FE * 4);
                 assert(ds4_gpu_begin_commands());
@@ -574,7 +583,7 @@ static void test_m5_paged_cache(void) {
     ds4_gpu_cleanup();
     g_ds4_m5 = cfg;
     g_ds4_shape = saved;
-    puts("m5 live weights in pages: ok");
+    printf("m5 live weights in pages, %s: ok\n", single_file ? "one GGUF" : "two files");
 }
 
 /* The six inputs of a mixer in one launch give the bits of six. */
@@ -778,7 +787,8 @@ int main(void) {
     test_m5_greedy_scores();
     test_m5_read_ahead();
     test_m5_ram_first();
-    test_m5_paged_cache();
+    test_m5_paged_cache(false);
+    test_m5_paged_cache(true);
     test_m5_q8_projections();
 #endif
     test_payload_tokens();

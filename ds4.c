@@ -2503,6 +2503,29 @@ static ds4_tensor *model_find_tensor(const ds4_model *m, const char *name) {
     return NULL;
 }
 
+/* The live-expert file inside a single-file GGUF, see M5_LIVE_MAGIC. */
+#define M5_LIVE_TENSOR "live.experts"
+
+/* Give the banks of a single-file GGUF the shape of whole ones: only
+ * m5_ssd_read_matrix knows where their experts are, so nothing else may read them. */
+static bool m5_single_file_banks(ds4_model *m, bool can_read) {
+    if (!model_find_tensor(m, M5_LIVE_TENSOR)) return true;
+    if (!can_read) {
+        fprintf(stderr, "ds4: this GGUF holds its experts without the weights that cannot matter: it needs --metal and --ssd-streaming\n");
+        return false;
+    }
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        ds4_tensor *t = &m->tensors[i];
+        const char *end = "_exps.weight";
+        const size_t n = strlen(end);
+        if (t->ndim != 3 || t->name.len < n || memcmp(t->name.ptr + t->name.len - n, end, n)) continue;
+        t->dim[2] = DS4_N_EXPERT;
+        t->elements = t->dim[0] * t->dim[1] * t->dim[2];
+        if (!tensor_nbytes(t->type, t->elements, &t->bytes)) return false;
+    }
+    return true;
+}
+
 
 /* Return the in-place tensor payload inside the mapped GGUF. */
 static const void *tensor_data(const ds4_model *m, const ds4_tensor *t) {
@@ -26098,7 +26121,8 @@ typedef struct {
     ds4_gpu_tensor *ssd_split_counts; /* [2, NE] rows of each expert: in RAM, being read */
     /* Paged pool, only with a live-expert file (118, 128) */
     int             live_fd;
-    int32_t        *live_index;     /* [layers * n_experts] -> entry of the file or -1 */
+    uint64_t        live_base;      /* where the file starts in the GGUF, 0 if it is a file of its own */
+    int32_t        *live_index;     /* [layers * n_experts] -> entry of the file, or -1 - place in the GGUF's bank */
     struct m5_live_entry *live_entry;
     ds4_gpu_tensor *live_group;     /* [entries, FE / 8] uint32 */
     ds4_gpu_tensor *ssd_table;      /* [slots] m5_slot; ssd_up_pool then holds both matrices */
@@ -29577,7 +29601,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     ds4_gpu_tensor_free(g->ssd_split_counts);
     ds4_gpu_tensor_free(g->live_group);
     ds4_gpu_tensor_free(g->ssd_table);
-    if (g->live_index) close(g->live_fd);
+    if (g->live_index && !g->live_base) close(g->live_fd);
     free(g->live_index);
     free(g->live_entry);
     free(g->ssd_slot_pages);
@@ -29621,7 +29645,9 @@ static bool m5_ssd_pread_exact(int fd, void *buf, uint64_t nbytes, uint64_t offs
  * and the four high ones of the same bytes. Its word is (live columns before
  * it << 8) | the mask of its live ones. Up rows and packed columns follow this
  * order. Packed down, for every four rows: the scales of each block, then one
- * 16-bit word per live column, a nibble for each row. */
+ * 16-bit word per live column, a nibble for each row.
+ * A single-file GGUF (130, gguf-tools/mistral5_single_file.py) has this file as
+ * the tensor M5_LIVE_TENSOR, and its banks hold only the other experts. */
 #define M5_LIVE_MAGIC UINT64_C(0x32305645564c4653) /* "SFLVEV02" */
 #define M5_LIVE_ALIGN 16384u
 
@@ -29744,6 +29770,10 @@ int ds4_engine_write_live_experts(ds4_engine *e) {
     const uint32_t layers = g_ds4_m5.n_blocks + 1;
     const uint64_t row = ld / 32 * 17;
     const ds4_tensor *up, *down;
+    if (model_find_tensor(m, M5_LIVE_TENSOR)) {
+        fprintf(stderr, "ds4: this GGUF already holds its live experts\n");
+        return 1;
+    }
     for (uint32_t il = 0; il < layers; il++) {
         if (m5_moe_banks(w, il, &up, &down) && (up->type != DS4_TENSOR_MXFP4 || down->type != DS4_TENSOR_MXFP4 ||
                                                 fe % 32 || ld % 32 || fe > DS4_MAX_FF_EXP)) {
@@ -29830,22 +29860,36 @@ int ds4_engine_write_live_experts(ds4_engine *e) {
     return bad;
 }
 
-/* Open the file made from these weights, if there is one. DS4_M5_LIVE=0 ignores it. */
+/* Where the banks have the experts that are not in the file: at their own number,
+ * or one after the other in a single-file GGUF. */
+static void m5_live_places(int32_t *index, uint32_t layers, uint32_t ne, bool single_file) {
+    for (uint32_t il = 0; il < layers; il++, index += ne) {
+        int32_t whole = 0;
+        for (uint32_t e = 0; e < ne; e++)
+            if (index[e] < 0) index[e] = -1 - (single_file ? whole++ : (int32_t)e);
+    }
+}
+
+/* Open the file made from these weights, if there is one, or the one inside a
+ * single-file GGUF. DS4_M5_LIVE=0 ignores the first. */
 static bool m5_live_open(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w) {
     const char *env = getenv("DS4_M5_LIVE");
     const uint32_t ne = DS4_N_EXPERT, fe = DS4_N_FF_EXP, layers = g_ds4_m5.n_blocks + 1;
-    char path[1024];
+    const ds4_tensor *in = model_find_tensor(m, M5_LIVE_TENSOR);
+    const uint64_t base = in ? in->abs_offset : 0;
+    char path[1024] = M5_LIVE_TENSOR;
     m5_live_header h;
     struct stat st;
     g->live_fd = -1;
-    if (env && !strcmp(env, "0")) return false;
+    if (!in && env && !strcmp(env, "0")) return false;
     if (fe % (32 * M5_PAGES) || g_ds4_m5.expert_latent_dim % (32 * M5_PAGES)) return false;
-    const uint64_t tag = m5_live_tag(m, w);
-    if (!m5_live_path(path, sizeof(path), tag)) return false;
-    const int fd = open(path, O_RDONLY);
+    const uint64_t tag = in ? 0 : m5_live_tag(m, w);
+    if (!in && !m5_live_path(path, sizeof(path), tag)) return false;
+    const int fd = in ? m->fd : open(path, O_RDONLY);
     if (fd < 0) return false;
-    bool ok = m5_ssd_pread_exact(fd, &h, sizeof(h), 0) && fstat(fd, &st) == 0 &&
-              h.magic == M5_LIVE_MAGIC && h.tag == tag && h.file_bytes == (uint64_t)st.st_size &&
+    bool ok = m5_ssd_pread_exact(fd, &h, sizeof(h), base) && fstat(fd, &st) == 0 &&
+              h.magic == M5_LIVE_MAGIC && (in || h.tag == tag) &&
+              h.file_bytes == (in ? in->bytes : (uint64_t)st.st_size) &&
               h.experts == ne && h.rows == fe && h.cols == g_ds4_m5.expert_latent_dim &&
               h.count > 0 && h.count <= layers * ne;
     const uint64_t entries = ok ? h.count * sizeof(m5_live_entry) : 0;
@@ -29853,24 +29897,27 @@ static bool m5_live_open(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weig
     if (ok) {
         g->live_entry = xmalloc(entries);
         g->live_group = ds4_gpu_tensor_alloc(groups);
-        ok = g->live_group && m5_ssd_pread_exact(fd, g->live_entry, entries, sizeof(h)) &&
-             m5_ssd_pread_exact(fd, ds4_gpu_tensor_contents(g->live_group), groups, sizeof(h) + entries) &&
-             m5_hash(m5_hash(tag, g->live_entry, entries), ds4_gpu_tensor_contents(g->live_group), groups) == h.index_hash;
+        ok = g->live_group && m5_ssd_pread_exact(fd, g->live_entry, entries, base + sizeof(h)) &&
+             m5_ssd_pread_exact(fd, ds4_gpu_tensor_contents(g->live_group), groups, base + sizeof(h) + entries) &&
+             m5_hash(m5_hash(h.tag, g->live_entry, entries), ds4_gpu_tensor_contents(g->live_group), groups) == h.index_hash;
     }
     if (!ok) {
-        fprintf(stderr, "ds4: ignoring a damaged %s: delete it, or make it again with --write-live-experts\n", path);
+        fprintf(stderr, in ? "ds4: damaged %s in the GGUF\n" :
+                "ds4: ignoring a damaged %s: delete it, or make it again with --write-live-experts\n", path);
         free(g->live_entry);
         ds4_gpu_tensor_free(g->live_group);
         g->live_entry = NULL;
         g->live_group = NULL;
-        close(fd);
+        if (!in) close(fd);
         return false;
     }
     g->live_fd = fd;
+    g->live_base = base;
     g->live_index = xmalloc((size_t)layers * ne * sizeof(int32_t));
     for (uint32_t i = 0; i < layers * ne; i++) g->live_index[i] = -1;
     for (uint32_t i = 0; i < h.count; i++)
         g->live_index[(g->live_entry[i].key >> 16) * ne + (g->live_entry[i].key & 0xffff)] = (int32_t)i;
+    m5_live_places(g->live_index, layers, ne, in != NULL);
     return true;
 }
 
@@ -30017,7 +30064,8 @@ static bool m5_ssd_read_matrix(const ds4_m5_gpu_graph *g, uint64_t base, uint32_
     const uint32_t *page = ((const m5_slot *)ds4_gpu_tensor_contents(g->ssd_table))[s].page +
                            (down ? m5_matrix_pages(g, a, false) : 0);
     const uint64_t used = m5_page_used(g, a, down), total = m5_matrix_bytes(g, a, down);
-    const uint64_t offset = !a ? base + expert * bytes : down ? m5_live_down(a, bytes / DS4_N_FF_EXP) : a->offset;
+    const uint64_t offset = !a ? base + (uint64_t)(-1 - g->live_index[(size_t)il * DS4_N_EXPERT + expert]) * bytes :
+                            g->live_base + (down ? m5_live_down(a, bytes / DS4_N_FF_EXP) : a->offset);
     for (uint64_t at = 0; at < total;) {
         struct iovec v[M5_PAGES];
         int n = 0;
@@ -30758,6 +30806,11 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             g->ssd_up_exp_bytes = up_exp_bytes;
             g->ssd_dn_exp_bytes = dn_exp_bytes;
             if (m5_live_open(g, m, w) && m5_paged_pool(g, w)) n_slots = g->ssd_n_slots;
+            else if (model_find_tensor(m, M5_LIVE_TENSOR)) {
+                fprintf(stderr, "ds4: this GGUF needs an expert cache of at least %.0f GB\n",
+                        ceil((double)(4 * NE * pair_bytes) / 1e9));
+                return false;
+            }
             /* Keep one layer's worth of room for transient misses. */
             if (n_slots > NE && n_moe > 1)
                 g->ssd_keep_per_layer = (uint32_t)((n_slots - NE) / (n_moe - 1));
@@ -33192,6 +33245,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     "ds4: expert profile/hotlist is Metal-only for now; ignoring for %s backend\n",
                     ds4_backend_name(e->backend));
         }
+    }
+    if (!m5_single_file_banks(&e->model, opt->inspect_only || (e->ssd_streaming && e->backend == DS4_BACKEND_METAL))) {
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
     }
     weights_bind(&e->weights,
                  &e->model,

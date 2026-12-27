@@ -70,6 +70,22 @@ message; weights damaged later on the disk are not detected, as in a GGUF. Delet
 it is always safe. `DS4_M5_LIVE=0` ignores it for one run. Below 2,048 experts of
 cache it is not used. Nano has too few of these weights.
 
+### The same in one GGUF
+
+`gguf-tools/mistral5_single_file.py` puts the GGUF and its live-expert file
+together, and leaves out the whole copy of the 4,697 experts:
+
+```sh
+python3 gguf-tools/mistral5_single_file.py FLASH.gguf ~/.sf/m5/models/live-*.experts OUT.gguf
+./sf-m5 -m OUT.gguf --ssd-streaming -p "..."
+```
+
+It takes 212 GB instead of 267, two and a half minutes to write and compare with
+the originals, and 232 GB of free space. Speed and output are those of the two
+files: this saves space, not time. Only `sf-m5` reads it, with `--ssd-streaming`
+and an expert cache of at least 24 GB; upstream ds4 and the parity check need the
+original GGUF.
+
 ## Pauses between answers
 
 The model's GPU memory stays locked in RAM for 120 seconds after the last work,
