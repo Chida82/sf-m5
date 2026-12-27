@@ -1,0 +1,23 @@
+# Tasks
+
+Every run needs the GPU and the SSD free of other work.
+
+## 1. Build
+
+- [ ] 1.1 Port the PR's kernels, their four calls and their kernel test; verify `make test-mxfp4-metal` passes and that each of the four calls picks the new kernel with `DS4_M5_EXPERT_ROWS4=1`
+- [ ] 1.2 Turn them on for M5 Max as well as M4; verify `DS4_M5_EXPERT_ROWS4=0` brings today's kernels back
+
+## 2. Same output
+
+- [ ] 2.1 Compare full logits with the switch on and off, Nano and Flash, plain and `--mtp`; verify they are byte-identical, otherwise close the change
+- [ ] 2.2 Run `make test`, `make test-mistral5` and `./ds4_test --metal-kernels`; verify the output names the tests that ran
+
+## 3. Measure
+
+- [ ] 3.1 Nano plain and `--mtp` at 1,500 and 12,000 tokens of context, 4 runs per side in mirrored order; verify at least +0.5% plain and no loss anywhere, otherwise close the change
+- [ ] 3.2 The same at 1,500 tokens on a hot Mac, after 5 minutes of continuous generation; verify no loss (at the lowest GPU clock the kernel benchmark gained 12 to 18% instead of 3%, so more is possible)
+- [ ] 3.3 Flash with `--mtp`, code and prose, 256-token answers, 4 runs per side; verify no loss
+
+## 4. Land
+
+- [ ] 4.1 Run the parity oracle from the orchestrator; verify every prompt is identical to upstream

@@ -48,3 +48,8 @@ any better filter or predictor could reach one layer ahead. Reading an expert
 takes longer than one layer, and today's reads already overlap the mixer and the
 shared expert of their own layer: starting one layer earlier mostly moves the
 wait. Two layers ahead the prediction covers only 42 to 53% of the misses.
+
+**Superseded on 2026-12-27** by `120-flash-decode-read-ahead-predictor`. The
+replay of the last row read `up` and `down` one after the other; with both at once
+it gives +12 to +16%. A stall that nobody had noticed, described in
+`126-flash-keep-memory-locked`, probably slowed the other rows too.
