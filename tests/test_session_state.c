@@ -684,7 +684,7 @@ static void test_m5_ram_first(void) {
     g.ssd_up_pool = ds4_gpu_tensor_alloc(SLOTS * BYTES);
     g.ssd_dn_pool = ds4_gpu_tensor_alloc(SLOTS * BYTES);
     g.ssd_slots_gpu = ds4_gpu_tensor_alloc(T * K * 4);
-    g.ssd_split_counts = ds4_gpu_tensor_alloc(2 * NE * 4);
+    g.ssd_split_counts = ds4_gpu_tensor_alloc(2 * m5_split_counts(T) * 4);
     g.top_idx = ds4_gpu_tensor_alloc(T * K * 4);
     g.latent = ds4_gpu_tensor_alloc(T * D * 4);
     g.router_logits = ds4_gpu_tensor_alloc(NE * T * 4);
@@ -722,7 +722,7 @@ static void test_m5_ram_first(void) {
         const bool ok = m5_ssd_prepare_layer_from_host(&g, &l, 0, T, NULL, NULL, NULL, false, &split);
         assert(ok == (run != 3) && split == (run >= 2));
         assert(g.ssd_misses - misses == (run == 0 ? NE : run == 1 ? 0 : NE / 2));
-        ds4_gpu_tensor *rest = ds4_gpu_tensor_view(g.ssd_split_counts, NE * 4, NE * 4);
+        ds4_gpu_tensor *rest = ds4_gpu_tensor_view(g.ssd_split_counts, m5_split_counts(T) * 4, m5_split_counts(T) * 4);
         if (ok && !split) assert(ds4_gpu_qwen4_moe_build_lists_tensor(g.router_logits, g.rx, g.top_idx, T, K, NE, T));
         if (ok) assert(m5_grouped_experts(&g, NULL, &l, split ? rest : g.rx, T));
         ds4_gpu_tensor_free(rest);
