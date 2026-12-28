@@ -1,0 +1,4 @@
+- [ ] 1.1 Input: client text tokenized as text; verify the three files above answer APPLE, and that prompts without markers give the same token ids as before
+- [ ] 1.2 Output: calls only from control tokens; verify a quoted `[TOOL_CALLS]` reaches the client as text, buffered and streamed, and a real call beside it still parses
+- [ ] 1.3 Cache: verify a conversation with a marker is reused in RAM on the next turn, and that no disk checkpoint is written for it
+- [ ] 1.4 `make test`, `make test-mistral5`; the same three files on Flash
