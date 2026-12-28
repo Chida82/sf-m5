@@ -28,4 +28,5 @@
 - [x] 4.1 #1472: not taken
 - [x] 4.2 Land #1452
       *`make test` and `make test-mistral5` passed with #1472 beside it. Alone: the build and the tests that need no GPU.*
-- [ ] 4.3 Before `sfctl update m5`: `make test-mistral5` without #1472, and the whole parity check on Nano
+- [x] 4.3 Before `sfctl update m5`: `make test-mistral5` without #1472, and the whole parity check on Nano
+      *2026-12-28, with the sync to f2593ef, `136` and `137` in: suite passed, parity 10 of 10 identical to ds4 at f2593ef, 14.7 to 28.0% faster.*
