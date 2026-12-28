@@ -1,0 +1,37 @@
+# time, run, chip temperature, then GB of each model file in the file cache of macOS before->after emptying it
+20:57:08 sweep flash ds4 1 51.1 °C cache 56.0->0.0 GB 0.0->0.0 GB
+20:59:11 sweep flash sf 1 80.7 °C cache 50.7->0.0 GB 0.0->0.0 GB
+21:01:03 sweep flash sf 2 85.2 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:02:51 sweep flash ds4 2 84.9 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:04:58 ctx2k flash ds4 1 87.2 °C cache 51.4->0.0 GB 0.0->0.0 GB
+21:05:45 ctx8k flash ds4 1 84.3 °C cache 51.9->0.0 GB 0.0->0.0 GB
+21:06:48 code flash ds4 1 80.2 °C cache 50.5->0.0 GB 0.0->0.0 GB
+21:07:30 code_mtp flash ds4 1 84.3 °C cache 51.1->0.0 GB 0.0->0.0 GB
+21:08:11 prose flash ds4 1 79.0 °C cache 51.0->0.0 GB 0.0->0.0 GB
+21:08:52 prose_mtp flash ds4 1 78.0 °C cache 51.1->0.0 GB 0.0->0.0 GB
+21:09:32 ctx2k flash sf 1 81.6 °C cache 51.3->0.0 GB 0.0->0.0 GB
+21:10:16 ctx8k flash sf 1 86.0 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:11:06 code flash sf 1 85.4 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:11:41 code_mtp flash sf 1 79.9 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:12:14 prose flash sf 1 81.1 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:12:49 prose_mtp flash sf 1 81.5 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:13:21 ctx2k flash sf 2 81.7 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:14:00 ctx8k flash sf 2 86.5 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:14:52 code flash sf 2 86.2 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:15:26 code_mtp flash sf 2 79.4 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:15:59 prose flash sf 2 79.8 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:16:34 prose_mtp flash sf 2 81.2 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:17:06 ctx2k flash ds4 2 80.8 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:17:56 ctx8k flash ds4 2 92.8 °C cache 50.6->0.0 GB 0.0->0.0 GB
+21:18:59 code flash ds4 2 79.4 °C cache 51.5->0.0 GB 0.0->0.0 GB
+21:19:40 code_mtp flash ds4 2 80.4 °C cache 52.1->0.0 GB 0.0->0.0 GB
+21:20:21 prose flash ds4 2 84.3 °C cache 52.0->0.0 GB 0.0->0.0 GB
+21:21:02 prose_mtp flash ds4 2 82.6 °C cache 52.1->0.0 GB 0.0->0.0 GB
+21:21:43 chat flash ds4 1 83.5 °C cache 52.3->0.0 GB 0.0->0.0 GB
+21:23:35 chat flash sf 1 82.7 °C cache 55.9->0.0 GB 0.0->0.0 GB
+21:24:48 chat flash sf 2 89.6 °C cache 0.0->0.0 GB 21.4->0.0 GB
+21:25:58 chat flash ds4 2 82.2 °C cache 0.0->0.0 GB 21.4->0.0 GB
+22:01:10 chat flash one 1 43.8 °C cache 0.0->0.0 GB 0.0->0.0 GB 52.0->0.0 GB
+22:02:28 chat flash two 1 86.4 °C cache 21.4->0.0 GB 0.0->0.0 GB 0.0->0.0 GB
+22:03:37 chat flash two 2 84.0 °C cache 21.5->0.0 GB 0.1->0.0 GB 0.0->0.0 GB
+22:04:46 chat flash one 2 86.3 °C cache 21.5->0.0 GB 0.1->0.0 GB 0.0->0.0 GB

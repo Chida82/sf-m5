@@ -65,7 +65,9 @@ hold 7,378 experts instead of 6,425. Answers are about 18% faster than with
 `flash-best`, and the output is the same bit for bit. The startup report says
 `live weights only`. Only `sf-m5` reads this file, with `--ssd-streaming` and an
 expert cache of at least 24 GB; upstream ds4 and the parity check need
-`flash-best`. Nano has too few of these weights.
+`flash-best`, or a file of the same size and layout made from `flash-live` in two
+minutes, without the download: `speed-bench/readme-20261228/whole.py`. Nano has too few
+of these weights.
 
 To make it from `flash-best`, with 280 GB of free space:
 

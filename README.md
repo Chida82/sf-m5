@@ -30,7 +30,7 @@ fork pushes both ideas to the end: one model family, one backend, and nothing
 else in the tree. Code for other models, other GPU backends and the bundled
 agent is deleted, not hidden behind flags. At the merge-base upstream tracks
 3,560 files and about 357,000 lines of C, Objective-C and Metal; this tree
-tracks 373 files, 127 of them notes on past changes in `openspec/`, and about
+tracks 379 files, 127 of them notes on past changes in `openspec/`, and about
 225,000 lines. The result is a source tree small
 enough that a person, or an LLM, can load it and see how Mistral 5 actually
 runs, which makes it cheap to try an idea, measure it and keep or drop it.
@@ -59,9 +59,8 @@ and stays in RAM. Flash is `flash-live`: it does not fit in 128 GB, so it runs w
 
 Same GGUF, same flags, upstream's own bench and CLI:
 
-| Measurement | ds4 t/s | sf t/s | sf vs ds4 |
+| tokens/s | ds4 `f2593ef` | sf `0a0363c` | sf vs ds4 |
 |---|---:|---:|---:|
-| *commit* | `f2593ef` | `0a0363c` | *+ is better* |
 | prefill, first 2,048 tokens | 1,490 | 1,704 | +14% |
 | prefill, +2,048 to context 4,096 | 1,444 | 1,634 | +13% |
 | prefill, +4,096 to context 8,192 | 1,438 | 1,595 | +11% |
@@ -97,33 +96,47 @@ Where it comes from (numbers in brackets are changes in
 - **Long context.** The sparse attention index scores every past token for each new one:
   scoring and top-k use the whole GPU (`88`).
 
-The margin on prefill and on long context was larger on 24 December, about 40%, against
-ds4 `dd23541`. Since then ds4 has written its own version of the same ideas: its
-119,385-token prompt went from 956 to 1,235 t/s and the answer after it from 50.1 to
-63.0.
+### Flash, against ds4
 
-### Flash, one drive
+Same model, same flags, one drive. ds4 reads the whole GGUF, `flash-best`. This child
+reads `flash-live`, the same model without the weights that cannot matter, which ds4 does
+not read. In this table both write the same text:
 
-ds4 does not read `flash-live`, so there is no ds4 column of today. The table of 24
-December is next to the new one: there both programs read `flash-best`, and ds4 has
-improved Flash since (`8d096bd`). The short questions are new, so they have no old value.
+| tokens/s | ds4 `f2593ef` | sf `0a0363c` | sf vs ds4 |
+|---|---:|---:|---:|
+| prefill, first 2,048 tokens | 191.0 | 200.9 | +5% |
+| prefill, +2,048 to context 4,096 | 293.7 | 401.3 | +37% |
+| prefill, +4,096 to context 8,192 | 327.9 | 389.2 | +19% |
+| prefill, +8,192 to context 16,384 | 329.8 | 375.4 | +14% |
+| prefill, +16,384 to context 32,768 | 323.2 | 371.1 | +15% |
+| answer after a 1,843-token prompt | 14.9 | 21.0 | +41% |
+| answer after 7,346 tokens | 14.7 | 20.5 | +39% |
+| short question, code | 13.9 | 18.8 | +35% |
+| the same with `--mtp` | 14.0 | 22.7 | +62% |
+| short question, prose | 14.2 | 19.0 | +34% |
+| the same with `--mtp` | 14.5 | 23.5 | +62% |
 
-| Measurement | ds4, 24 Dec | sf, 24 Dec | sf now | now vs 24 Dec |
-|---|---:|---:|---:|---:|
-| *commit* | `dd23541` | `4ac0e84` | `0a0363c` | *+ is better* |
-| prefill, first 2,048 tokens | 171.3 | 185.3 | 200.7 | +8% |
-| prefill, +2,048 to context 4,096 | 240.8 | 289.0 | 390.6 | +35% |
-| prefill, +4,096 to context 8,192 | 261.9 | 332.2 | 382.8 | +15% |
-| prefill, +8,192 to context 16,384 | 260.8 | 358.7 | 376.1 | +5% |
-| prefill, +16,384 to context 32,768 | 252.7 | 351.8 | 368.8 | +5% |
-| answer after a 1,843-token prompt | 14.1 | 15.1 | 20.7 | +37% |
-| answer after 7,346 tokens | 13.8 | 14.6 | 20.1 | +38% |
-| short question, code | | | 18.5 | |
-| the same with `--mtp` | | | 22.3 | |
-| short question, prose | | | 18.6 | |
-| the same with `--mtp` | | | 23.3 | |
+A chat on the server (`--mtp`, 70 GB of experts, a 32K context): eight messages, answers
+of 64 tokens. The speed of a message counts everything up to the first token of the
+answer:
 
-What changed since that table:
+| tokens/s | ds4 `f2593ef` | sf `0a0363c` | sf vs ds4 |
+|---|---:|---:|---:|
+| first message, 2,077 tokens, RAM empty | 169.5 | 183.0 | +8% |
+| messages of 255 to 277 tokens | 62.2 | 134.3 | +116% |
+| messages of 539 to 557 tokens | 102.2 | 192.6 | +88% |
+| messages of 1,063 to 2,077 tokens | 187.5 | 306.0 | +63% |
+| answers | 13.0 | 28.1 | +116% |
+
+Here the first two answers are the same, then some words change. The two programs guess
+different words with `--mtp`, and a wrong guess at the end of an answer can change the
+last bits of the numbers from which the next message starts, in ds4 too. When we forced
+the same wrong guess, each program gave the numbers of the other, bit for bit.
+
+One thing is slower: with the RAM empty, the first word of the answer to a short question
+comes after 4.9-5.2 s, in ds4 after 4.7-4.9.
+
+Where it comes from, with what each change gave when it was made:
 - **A file without the weights that cannot matter** (`118`, `128`, `130`). One expert in
   four has many weights that are zero, or are later multiplied by zero. In `flash-live`
   they are not there: they are neither read, nor kept, nor computed. The rows of `up`
@@ -131,8 +144,7 @@ What changed since that table:
   (`128`): another +7 to +8% and +11 to +17%.
 - **The experts used most stay in RAM** (`139`). When the RAM is full, the expert to
   forget is the one used least in a window that fades, over all the messages and answers
-  of a chat. Before, it was the one not used for the longest time, however much the chat
-  had needed it.
+  of a chat.
 - **Reads from one queue, without the file cache of macOS** (`138`). macOS kept a second
   copy of what the engine read, in RAM it then had to free. With a small expert cache the
   reads still use it. `138` and `139` together, on the server in a warm chat: messages
@@ -140,10 +152,13 @@ What changed since that table:
 - **Reading ahead** (`120`). While the GPU runs a layer, the experts the next one will
   probably choose are already being read: answers +6 to +15%.
 - **Experts used as they arrive** (`110`, `112`). The GPU starts from the experts already
-  in RAM, also when it checks an MTP draft: follow-up turns +3 to +20%. `--mtp`, which
-  gave nothing on Flash, now gives +21 to +25%.
+  in RAM, also when it checks an MTP draft: follow-up turns +3 to +20%. Here `--mtp`
+  makes an answer 21 to 24% faster, in ds4 1 to 2%.
 - **Larger default cache** (`108`). 11 GiB kept aside for a prefill path that Mistral 5
   does not use now hold experts: answers +9 to +13%.
+- **Prompts.** The kernels of Nano's prefill. When a prompt adds 8192 tokens or more, two
+  chunks run at each layer before the next one, so fewer experts are read twice (`92`).
+  While the CPU waits for the router, the GPU keeps working (`90`).
 
 ### Flash, with a second drive
 
@@ -152,7 +167,7 @@ With a copy of `flash-live` on an external SSD the experts are read from both dr
 alone gives 13.8 GB/s, with a PCIe 5 SSD in a Thunderbolt 5 case 20.2. The output is the
 same bit for bit.
 
-| Measurement | one drive t/s | two drives t/s | |
+| tokens/s | sf `0a0363c`, one drive | sf `0a0363c`, two drives | |
 |---|---:|---:|---:|
 | prefill, first 2,048 tokens | 200.7 | 275.5 | +37% |
 | prefill, +2,048 to context 4,096 | 390.6 | 378.3 | -3% |
@@ -166,22 +181,20 @@ same bit for bit.
 | short question, prose | 18.6 | 20.4 | +10% |
 | the same with `--mtp` | 23.3 | 26.2 | +12% |
 
-A chat on the server (`--mtp`, 70 GB of experts, a 32K context): eight messages, answers
-of 64 tokens. The speed of a message counts everything up to the first token of the
-answer:
+The same chat on the server:
 
-| Measurement | one drive t/s | two drives t/s | |
+| tokens/s | sf `0a0363c`, one drive | sf `0a0363c`, two drives | |
 |---|---:|---:|---:|
-| first message, 2,077 tokens, RAM empty | 187.5 | 238.0 | +27% |
-| messages of 255 to 277 tokens | 127.5 | 152.0 | +19% |
-| messages of 539 to 557 tokens | 179.8 | 200.7 | +12% |
-| messages of 1,063 to 2,077 tokens | 245.0 | 245.3 | +0% |
-| answers | 26.4 | 27.3 | +3% |
+| first message, 2,077 tokens, RAM empty | 183.0 | 241.5 | +32% |
+| messages of 255 to 277 tokens | 133.8 | 181.0 | +35% |
+| messages of 539 to 557 tokens | 190.9 | 251.5 | +32% |
+| messages of 1,063 to 2,077 tokens | 289.4 | 314.8 | +9% |
+| answers | 27.9 | 29.9 | +7% |
 
 The second drive counts while the experts are not in RAM yet: the first message, short
 messages, an answer on a new subject. With the RAM empty, the first word of the answer to
-a short question comes after 3.7-3.8 s instead of 4.6-4.9. Long prompts gain nothing, because
-there the GPU sets the pace. The `m5-flash` service reads from one drive.
+a short question comes after 3.7-3.8 s instead of 4.6-4.9. Long prompts gain nothing,
+because there the GPU sets the pace. The `m5-flash` service reads from one drive.
 
 ### Memory for the context
 
@@ -196,9 +209,8 @@ affected. The decode rows above do not cross a doubling.
 
 ### How it was measured
 
-On 2026-12-28, this child at `0a0363c` and, for Nano, ds4 at the merge-base
-`f2593ef`, both built with `make`. `speed-bench/readme-20261228/measure.sh` has
-every command:
+On 2026-12-28, this child at `0a0363c` and ds4 at the merge-base `f2593ef`, both
+built with `make`. `speed-bench/readme-20261228/measure.sh` has every command:
 - The prefill rows up to 32768 use the bench (`ds4-bench`, `sf-m5-bench`) on
   *I Promessi Sposi*, with frontiers from 2048 to 32768 doubling and
   `--gen-tokens 0`. Each row is the speed of the tokens added since the
@@ -208,23 +220,29 @@ every command:
   438 KB of the same text as prompts, and two short questions, an LRU cache in C
   for code and a B-tree explanation for prose. The rows give the CLI's own
   speed. The 119,385-token prefill row comes from the same runs.
-- Runs alternate: ds4, sf, sf, ds4 on Nano, and one drive, two, two, one on
-  Flash. Every row is the mean of two runs, except those of the prompts of 60,080
+- For Flash, ds4 ran on a file made by `whole.py` from `flash-live`: the size and
+  the layout of `flash-best`, zeros where `flash-live` leaves weights out.
+- macOS keeps in RAM a part of the files that a program reads. It was emptied before
+  every run of Flash against ds4 and before every chat.
+- Runs alternate: ds4, sf, sf, ds4, and one drive, two, two, one. The two drives
+  are another series: its one-drive column can differ from the one next to ds4.
+  Every row is the mean of two runs, except those of the prompts of 60,080
   and 119,385 tokens, which have one run per program. The two runs agreed within
   4% on every prefill row and within 5% on every answer row.
 - The chat is `speed-bench/readme-20261228/chat.py`, in the same order; its runs
-  agreed within 10%.
+  agreed within 14%.
 - `fanboost` was running with its thermal protection active, so the fans go
   to full speed above 85 °C and back to Apple's curve below 75 °C, as in the
   other StarForge children. Runs followed each other with no cool-down; after
-  the first, each started with the chip at 60-100 °C.
-- The text of every run is identical: between ds4 and this child, with and
-  without `--mtp`, with one drive and with two.
+  the first of a series, each started with the chip at 60-100 °C.
+- The text of every CLI run is identical: between ds4 and this child, with and
+  without `--mtp`, with one drive and with two. The chat is identical in every run
+  of the same program, with one drive and with two.
 
-The bench CSVs, the summary and the starting temperatures are in
-`speed-bench/readme-20261228`, those of the December 24 column of Flash in
-`speed-bench/readme-20261224`, whose `first-token-pause` holds the two runs that
-timed the doublings. `docs/PERFORMANCE.md` gives the bench commands.
+The scripts, the bench CSVs, the summary and the starting temperatures are in
+`speed-bench/readme-20261228`. The two runs that timed the doublings of the context
+are in `speed-bench/readme-20261224/first-token-pause`. `docs/PERFORMANCE.md` gives
+the bench commands.
 
 ## Speed without changing the output
 
@@ -248,7 +266,7 @@ Three bug fixes and a safety net are the exceptions.
 | Path | Guarantee |
 |---|---|
 | Prefill and decode | logits **byte-identical** to the build before each step, on prose and code prompts at frontiers up to 32768, plus greedy logprobs plain, with `--mtp` and with an image |
-| Against upstream ds4 | greedy output **token-identical** to ds4 at the merge-base (every CLI run above) |
+| Against upstream ds4 | greedy output **token-identical** to ds4 at the merge-base (every CLI run above). In a chat with `--mtp` some words can differ, for the reason given under the chat table of Flash |
 
 **How it is checked.** Every change goes through:
 - `make test`, whose output must name the tests that ran, and

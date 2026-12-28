@@ -1,12 +1,15 @@
 # The chat of the README: eight turns of 255 to 2,077 new tokens about the novel, answers of 64 tokens, greedy.
-# From the root of this repository: python3 speed-bench/readme-20261228/chat.py [options for sf-m5-server ...]
+# From the root of this repository: python3 speed-bench/readme-20261228/chat.py [options for the server ...]
+# For ds4: SERVER=<its folder>/ds4-server MODEL=<whole GGUF of Flash, see whole.py>
 # Prints a hash of the texts, tokens/s up to the first token of every turn, and the mean tokens/s of the answers.
-import hashlib, json, subprocess, sys, time, urllib.request
+import hashlib, json, os, subprocess, sys, time, urllib.request
 URL = 'http://127.0.0.1:8096/v1/'
-MODEL = 'gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf'
+MODEL = os.path.abspath(os.environ.get('MODEL', 'gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf'))
+SERVER = os.path.abspath(os.environ.get('SERVER', 'sf-m5-server'))
 text = open('speed-bench/promessi_sposi.txt').read()
-server = subprocess.Popen(['./sf-m5-server', '-m', MODEL, '--port', '8096', '--ctx', '32768', '--mtp', '--ssd-streaming',
-                           '--ssd-streaming-cache-experts', '70GB'] + sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+server = subprocess.Popen([SERVER, '-m', MODEL, '--port', '8096', '--ctx', '32768', '--mtp', '--ssd-streaming',
+                           '--ssd-streaming-cache-experts', '70GB'] + sys.argv[1:],
+                          cwd=os.path.dirname(SERVER), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     for _ in range(90):
         try: urllib.request.urlopen(URL + 'models'); break
