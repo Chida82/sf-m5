@@ -7956,7 +7956,7 @@ int main(int argc, char **argv) {
             chat_msgs_free(&msgs);
             return 2;
         }
-        char *text = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK41,
+        char *text = render_chat_prompt_text_for_syntax(NULL, SERVER_MODEL_SYNTAX_DEEPSEEK41,
                                                        &msgs, NULL, NULL, mode);
         fputs(text, stdout);
         free(text); chat_msgs_free(&msgs);

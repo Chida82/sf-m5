@@ -593,6 +593,7 @@ static void id_list_free(stop_list *ids);
 static bool responses_live_has_call_id(server *s, const char *id);
 static bool anthropic_live_has_call_id(server *s, const char *id);
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids);
+static ds4_engine *server_engine(server *s);
 
 typedef struct {
     req_kind kind;
@@ -2898,9 +2899,26 @@ static void append_qwen_tool_calls_text(buf *b, const tool_calls *calls, bool ha
 
 static void qwen4_json(buf *out, const char *raw);
 
+/* Append text that comes from the client. Words that spell a control token,
+ * such as [INST], must reach the model as words. */
+static void append_literal(ds4_engine *e, buf *b, const char *s) {
+    if (!s) return;
+    size_t n = 0;
+    char *marked = ds4_literal_text(e, b->ptr, b->len, s, strlen(s), &n);
+    buf_append(b, marked, n);
+    free(marked);
+}
+
+static void append_literal_json(ds4_engine *e, buf *b, const char *raw) {
+    buf json = {0};
+    qwen4_json(&json, raw);
+    append_literal(e, b, json.ptr);
+    buf_free(&json);
+}
+
 /* Preserve sampled argument spelling on replay. The API's call ids link
  * results to calls on the wire, but do not appear in the Tekken template. */
-static void append_mistral_calls(buf *b, const tool_calls *calls) {
+static void append_mistral_calls(ds4_engine *e, buf *b, const tool_calls *calls) {
     if (!calls || !calls->len) return;
     if (calls->raw_tool_text) {
         buf_puts(b, calls->raw_tool_text);
@@ -2908,8 +2926,10 @@ static void append_mistral_calls(buf *b, const tool_calls *calls) {
     }
     for (int i = 0; i < calls->len; i++) {
         const tool_call *tc = &calls->v[i];
-        buf_printf(b, "[TOOL_CALLS]%s[ARGS]", tc->name);
-        qwen4_json(b, tc->arguments && *tc->arguments ? tc->arguments : "{}");
+        buf_puts(b, "[TOOL_CALLS]");
+        append_literal(e, b, tc->name);
+        buf_puts(b, "[ARGS]");
+        append_literal_json(e, b, tc->arguments && *tc->arguments ? tc->arguments : "{}");
     }
 }
 
@@ -2918,7 +2938,8 @@ static void append_tool_calls_text_for_syntax(buf *b,
                                               const tool_calls *calls,
                                               const tool_schema_orders *tool_orders) {
     if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
-        append_mistral_calls(b, calls);
+        /* These calls were just sampled: their raw text has its marks. */
+        append_mistral_calls(NULL, b, calls);
     } else if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         append_glm_tool_calls_text(b, calls, tool_orders);
     } else if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
@@ -3596,27 +3617,27 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
     return buf_take(&out);
 }
 
-static void append_mistral_conversation(buf *out, const chat_msgs *msgs,
+static void append_mistral_conversation(ds4_engine *e, buf *out, const chat_msgs *msgs,
                                         int start, ds4_think_mode think_mode) {
     for (int i = start; i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
         if (!strcmp(m->role, "system") || !strcmp(m->role, "developer")) continue;
         if (!strcmp(m->role, "user")) {
             buf_puts(out, "[INST]");
-            if (m->content) buf_puts(out, m->content);
+            append_literal(e, out, m->content);
             buf_puts(out, "[/INST]");
         } else if (!strcmp(m->role, "tool")) {
             buf_puts(out, "[TOOL_RESULTS]");
-            if (m->content) buf_puts(out, m->content);
+            append_literal(e, out, m->content);
             buf_puts(out, "[/TOOL_RESULTS]");
         } else if (!strcmp(m->role, "assistant")) {
             if (m->reasoning && m->reasoning[0]) {
                 buf_puts(out, "[THINK]");
-                buf_puts(out, m->reasoning);
+                append_literal(e, out, m->reasoning);
                 buf_puts(out, "[/THINK]");
             }
-            if (m->content) buf_puts(out, m->content);
-            append_mistral_calls(out, &m->calls);
+            append_literal(e, out, m->content);
+            append_mistral_calls(e, out, &m->calls);
             buf_puts(out, "</s>");
         }
     }
@@ -3625,7 +3646,7 @@ static void append_mistral_conversation(buf *out, const chat_msgs *msgs,
     }
 }
 
-static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs,
+static char *render_mistral5_chat_prompt_text(ds4_engine *e, const chat_msgs *msgs,
                                               const char *tool_schemas,
                                               ds4_think_mode think_mode) {
     buf out = {0};
@@ -3639,7 +3660,7 @@ static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs,
             } else {
                 buf_puts(&out, "\n\n");
             }
-            if (msgs->v[i].content) buf_puts(&out, msgs->v[i].content);
+            append_literal(e, &out, msgs->v[i].content);
         }
     }
     if (has_sys) buf_puts(&out, "[/SYSTEM_PROMPT]");
@@ -3653,7 +3674,7 @@ static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs,
             if (!json_raw_value(&s, &raw)) break;
             if (!first) buf_puts(&out, ", ");
             buf_puts(&out, "{\"type\": \"function\", \"function\": ");
-            qwen4_json(&out, raw);
+            append_literal_json(e, &out, raw);
             buf_putc(&out, '}');
             free(raw);
             first = false;
@@ -3669,17 +3690,17 @@ static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs,
         buf_puts(&out, "[/MODEL_SETTINGS]");
     }
 
-    append_mistral_conversation(&out, msgs, 0, think_mode);
+    append_mistral_conversation(e, &out, msgs, 0, think_mode);
     return buf_take(&out);
 }
 
-static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
+static char *render_chat_prompt_text_for_syntax(ds4_engine *e, server_model_syntax syntax,
                                                 const chat_msgs *msgs,
                                                 const char *tool_schemas,
                                                 const tool_schema_orders *tool_orders,
                                                 ds4_think_mode think_mode) {
     if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
-        return render_mistral5_chat_prompt_text(msgs, tool_schemas, think_mode);
+        return render_mistral5_chat_prompt_text(e, msgs, tool_schemas, think_mode);
     }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return render_glm_chat_prompt_text(msgs, tool_schemas,
@@ -3695,12 +3716,18 @@ static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
 }
 
 static void render_request_chat(ds4_engine *e, request *r, const chat_msgs *msgs, const char *schemas) {
+    /* A stop string that spells a control token must match the words too. */
+    for (int i = 0, n = r->stops.len; i < n; i++) {
+        char *s = ds4_literal_text(e, NULL, 0, r->stops.v[i], strlen(r->stops.v[i]), NULL);
+        if (strcmp(s, r->stops.v[i])) stop_list_push(&r->stops, s);
+        else free(s);
+    }
     if (false) {
         bool has_images = false;
         for (int i = 0; i < msgs->len; i++) has_images |= msgs->v[i].images.len != 0;
         r->prompt_text = render_qwen4_protocol(e, has_images ? NULL : &r->prompt, msgs, 0, schemas, r->think_mode, false);
     } else {
-        r->prompt_text = render_chat_prompt_text_for_syntax(r->model_syntax, msgs, schemas, &r->tool_orders, r->think_mode);
+        r->prompt_text = render_chat_prompt_text_for_syntax(e, r->model_syntax, msgs, schemas, &r->tool_orders, r->think_mode);
     }
 }
 
@@ -3709,7 +3736,7 @@ static DS4_SERVER_MAYBE_UNUSED char *render_chat_prompt_text(
         const char *tool_schemas,
         const tool_schema_orders *tool_orders,
         ds4_think_mode think_mode) {
-    return render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK,
+    return render_chat_prompt_text_for_syntax(NULL, SERVER_MODEL_SYNTAX_DEEPSEEK,
                                               msgs, tool_schemas,
                                               tool_orders, think_mode);
 }
@@ -3910,14 +3937,14 @@ static char *render_qwen_live_tool_tail(const chat_msgs *msgs, int start,
     return buf_take(&out);
 }
 
-static char *render_live_tool_tail_for_syntax(server_model_syntax syntax,
+static char *render_live_tool_tail_for_syntax(ds4_engine *e, server_model_syntax syntax,
                                               const chat_msgs *msgs, int start,
                                               const tool_schema_orders *tool_orders,
                                               ds4_think_mode think_mode) {
     if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
         buf out = {0};
         buf_puts(&out, "</s>");
-        append_mistral_conversation(&out, msgs, start, think_mode);
+        append_mistral_conversation(e, &out, msgs, start, think_mode);
         return buf_take(&out);
     }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
@@ -3934,7 +3961,7 @@ static char *render_live_tool_tail_for_syntax(server_model_syntax syntax,
 static DS4_SERVER_MAYBE_UNUSED char *render_live_tool_tail(
         const chat_msgs *msgs, int start,
         ds4_think_mode think_mode) {
-    return render_live_tool_tail_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK,
+    return render_live_tool_tail_for_syntax(NULL, SERVER_MODEL_SYNTAX_DEEPSEEK,
                                             msgs, start, NULL, think_mode);
 }
 
@@ -3942,7 +3969,7 @@ static char *render_request_live_tool_tail(server *s, const request *r,
                                            const chat_msgs *msgs, int start,
                                            const stop_list *ids) {
     if (r->model_syntax != SERVER_MODEL_SYNTAX_DEEPSEEK41)
-        return render_live_tool_tail_for_syntax(r->model_syntax, msgs, start,
+        return render_live_tool_tail_for_syntax(server_engine(s), r->model_syntax, msgs, start,
                                                  &r->tool_orders, r->think_mode);
     /* Output-only requests omit the assistant message which declares order.
      * Copy the remembered order under its mutex, never borrow mutable IDs. */
@@ -5766,7 +5793,14 @@ static bool send_all(int fd, const void *p, size_t n) {
     long long deadline = wall_ms() + DS4_SERVER_SEND_STALL_TIMEOUT_MS;
     while (n) {
         if (g_stop_requested) return false;
-        ssize_t w = send(fd, s, n, 0);
+        /* The marks on literal control words are ours: clients never see them. */
+        if (*s == DS4_LITERAL_MARK) {
+            s++;
+            n--;
+            continue;
+        }
+        const char *mark = memchr(s, (unsigned char)DS4_LITERAL_MARK, n);
+        ssize_t w = send(fd, s, mark ? (size_t)(mark - s) : n, 0);
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             long long remaining = deadline - wall_ms();
@@ -6973,11 +7007,13 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
                          code == 409 ? "Conflict" :
                          code == 500 ? "Internal Server Error" : "Error";
     const size_t body_len = body ? strlen(body) : 0;
+    size_t sent_len = body_len; /* send_all() drops the marks. */
+    for (size_t i = 0; i < body_len; i++) sent_len -= body[i] == DS4_LITERAL_MARK;
     buf h = {0};
     buf_printf(&h,
         "HTTP/1.1 %d %s\r\n"
         "Content-Length: %zu\r\n",
-        code, reason, body_len);
+        code, reason, sent_len);
     if (type && type[0]) {
         buf_puts(&h, "Content-Type: ");
         buf_puts(&h, type);
@@ -10437,6 +10473,7 @@ struct server {
     int decode_pending;
     int active_generations;
     int mixed_prefill_quantum;
+    bool loop_escaping;
     int idle_prefill_quantum;   /* the engine's prefill cap, wide chunks while nothing generates */
     int last_prefill_slot;
     pthread_mutex_t mu;
@@ -10450,6 +10487,10 @@ struct server {
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
 };
+
+static ds4_engine *server_engine(server *s) {
+    return s ? s->engine : NULL;
+}
 
 static void server_inference_lock(server *s) {
     pthread_mutex_lock(&s->inference_mu);
@@ -12471,6 +12512,19 @@ static bool thinking_tail_ends_with(const thinking_state *st, const char *s) {
     return st->tail_len >= n && !memcmp(st->tail + st->tail_len - n, s, (size_t)n);
 }
 
+/* The length of the passage that the last tokens repeat word for word, or 0: at
+ * least three copies and 384 tokens. The first and last copy may be incomplete.
+ * Same rule as ds4-agent's agent_thinking_period. */
+static int thinking_loop_period(const int *v, int n) {
+    if (n < 384) return 0;
+    for (int p = 1; p <= 2048 && p <= n / 3; p++) {
+        if (v[n - 1] != v[n - 1 - p]) continue;
+        const int span = p * 3 > 384 ? p * 3 : 384;
+        if (!memcmp(v + n - span, v + n - span + p, (size_t)(span - p) * sizeof(*v))) return p;
+    }
+    return 0;
+}
+
 static void thinking_state_feed(thinking_state *st, const char *p, size_t len) {
     if (!st || !p) return;
     const char *open = syntax_think_open(st->syntax);
@@ -14244,6 +14298,10 @@ decode_again:
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
     size_t think_recovery_scan_from = 0;
+    int think_from = -1; /* session position where the open reasoning starts */
+    int next_loop_check = 0;
+    ds4_tokens forced = {0}; /* tokens to emit instead of sampling */
+    int forced_pos = 0;
     dsml_decode_tracker dsml_tracker;
     dsml_decode_tracker_init(&dsml_tracker);
     dsml_tracker.model_syntax = j->req.model_syntax;
@@ -14268,8 +14326,38 @@ decode_again:
         if (greedy_tool_syntax) {
             temperature = 0.0f;
         }
+        if (!thinking.inside) think_from = -1;
+        else if (think_from < 0) think_from = ds4_session_pos(slot->session);
+        if (forced_pos == forced.len) forced.len = forced_pos = 0;
+        /* A reasoning that repeats itself would go on until the output limit.
+         * Add a sentence that says so and close it: the model answers from what
+         * it has. Wait for a whole UTF-8 character. */
+        if (s->loop_escaping && think_from >= 0 && !forced.len && completion >= next_loop_check &&
+            j->req.kind == REQ_CHAT && !j->req.ignore_eos &&
+            utf8_stream_safe_len(text.ptr, 0, text.len, false) == text.len) {
+            next_loop_check = completion + 32;
+            const ds4_tokens *all = ds4_session_tokens(slot->session);
+            const int period = thinking_loop_period(all->v + think_from, all->len - think_from);
+            if (period) {
+                buf exit_text = {0};
+                buf_puts(&exit_text, "\n\nWait, I'm stuck in a loop and I need to stop repeating myself immediately.");
+                buf_puts(&exit_text, syntax_think_close(j->req.model_syntax));
+                ds4_tokenize_rendered_chat(s->engine, exit_text.ptr, &forced);
+                buf_free(&exit_text);
+                if (forced.len >= max_tokens - completion) {
+                    forced.len = 0; /* no room left for an answer */
+                } else {
+                    server_log(DS4_LOG_WARNING,
+                               "ds4-server: chat ctx=%s closed a reasoning loop of %d tokens after %d generated tokens",
+                               ctx_span, period, completion);
+                    trace_event(s, trace_id, "reasoning loop: period=%d gen=%d forced=%d",
+                                period, completion, forced.len);
+                }
+            }
+        }
+        const bool forcing = forced_pos < forced.len;
         const int eos_token = ds4_token_eos(s->engine);
-        int token = j->req.ignore_eos ?
+        int token = forcing ? forced.v[forced_pos++] : j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
             ds4_session_sample(slot->session, temperature, top_k,
@@ -14291,7 +14379,7 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
+        if (!s->batched_mode && !forcing &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
@@ -14315,7 +14403,7 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (s->batched_mode && s->qwen4_batch_mtp && !forcing &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
                    (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
                    getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
@@ -14358,7 +14446,7 @@ decode_again:
             }
 
             size_t piece_len = 0;
-            char *piece = ds4_token_text(s->engine, token, &piece_len);
+            char *piece = ds4_token_rendered_text(s->engine, token, text.ptr, text.len, &piece_len);
             ds4_session_note_output(slot->session, token);
             completion++;
             kept++;
@@ -14576,6 +14664,7 @@ decode_again:
         }
         if (stop_decode) break;
     }
+    ds4_tokens_free(&forced);
     server_generation_leave(s);
 
     if (job_cancelled(j)) {
@@ -15779,6 +15868,7 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    bool loop_escaping;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -15917,6 +16007,7 @@ static server_config parse_options(int argc, char **argv) {
         .default_tokens = 393216,
         .tool_memory_max_ids = DS4_TOOL_MEMORY_DEFAULT_MAX_IDS,
         .mixed_prefill_quantum = 128,
+        .loop_escaping = true,
     };
     c.kv_cache = kv_cache_default_options();
 
@@ -16000,6 +16091,8 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.loop_escaping = false;
         } else if (!strcmp(arg, "--log-max-mb")) {
             c.log_max_bytes = (uint64_t)parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg) << 20;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
@@ -16234,6 +16327,7 @@ int main(int argc, char **argv) {
     s.batched_mode = cfg.batched_sessions > 0;
     s.qwen4_batch_mtp = false;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
+    s.loop_escaping = cfg.loop_escaping;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
@@ -16461,6 +16555,20 @@ static void test_batched_prefill_round_robin(void) {
     slots[0].prefill_waiting = false;
     slots[2].prefill_waiting = false;
     TEST_ASSERT(server_next_prefill_slot_locked(&s) == -1);
+}
+
+static void test_thinking_loop_period(void) {
+    static int t[3 * 2048 + 32];
+    const int periods[] = {1, 13, 608, 2048};
+    for (size_t i = 0; i < sizeof(periods) / sizeof(*periods); i++) {
+        const int p = periods[i], n = 3 * p > 384 ? 3 * p : 384;
+        for (int j = 0; j < n + 31; j++) t[j] = j % p;
+        TEST_ASSERT(!thinking_loop_period(t, n - 1));
+        TEST_ASSERT(thinking_loop_period(t, n) == p);
+        TEST_ASSERT(thinking_loop_period(t + 13, n + 18) == p);
+        t[n - 2] = -1; /* one different token: not a loop */
+        TEST_ASSERT(!thinking_loop_period(t, n));
+    }
 }
 
 static void test_mixed_prefill_quantum_option(void) {
@@ -18743,9 +18851,9 @@ static void test_render_blank_reasoning_is_absent(void) {
     TEST_ASSERT(parse_messages(&p1, &pad));
     TEST_ASSERT(parse_messages(&p2, &none));
 
-    char *a = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK41,
+    char *a = render_chat_prompt_text_for_syntax(NULL, SERVER_MODEL_SYNTAX_DEEPSEEK41,
                                                 &pad, NULL, NULL, DS4_THINK_MEDIUM);
-    char *b = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK41,
+    char *b = render_chat_prompt_text_for_syntax(NULL, SERVER_MODEL_SYNTAX_DEEPSEEK41,
                                                 &none, NULL, NULL, DS4_THINK_MEDIUM);
     TEST_ASSERT(a != NULL);
     TEST_ASSERT(b != NULL);
@@ -18886,10 +18994,10 @@ static void test_mistral5_tool_round_trip(void) {
                         {.role="assistant", .content=content, .reasoning=reason, .calls=parsed},
                         {.role="tool", .content="42"}};
     chat_msgs msgs = {.v=items, .len=3};
-    char *full = render_mistral5_chat_prompt_text(&msgs, "{\"name\":\"read\"}", r.think_mode);
+    char *full = render_mistral5_chat_prompt_text(NULL, &msgs, "{\"name\":\"read\"}", r.think_mode);
     TEST_ASSERT(strstr(full, "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"read\"}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]"));
     TEST_ASSERT(strstr(full, "[INST]Hi[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]read[ARGS]"));
-    char *tail = render_live_tool_tail_for_syntax(r.model_syntax, &msgs, 2, NULL, r.think_mode);
+    char *tail = render_live_tool_tail_for_syntax(NULL, r.model_syntax, &msgs, 2, NULL, r.think_mode);
     TEST_ASSERT(!strcmp(tail, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]") && strstr(full, tail));
     free(full); free(tail); free(suffix); free(content); free(reason);
     buf_free(&raw);
@@ -18898,6 +19006,15 @@ static void test_mistral5_tool_round_trip(void) {
         "[TOOL_CALLS]a[ARGS]{}[TOOL_CALLS]b[ARGS]{", false, &content, &reason, &parsed));
     TEST_ASSERT(!parsed.len);
     free(content); free(reason);
+    /* A marked [TOOL_CALLS] is a word: the stream releases it, no call starts
+     * there, and the real call next to it still parses. */
+    const char *quoted = "see [TOOL_CALLS\xff][TOOL_CALLS]read[ARGS]{\"path\":\"[ARGS\xff]\"}";
+    TEST_ASSERT(text_stream_safe_limit(quoted, 0, 17, &r, false) == 17);
+    TEST_ASSERT(parse_mistral5_generated_message_ex(quoted, false, &content, &reason, &parsed));
+    TEST_ASSERT(!strcmp(content, "see [TOOL_CALLS\xff]") && parsed.len == 1);
+    TEST_ASSERT(!strcmp(parsed.v[0].arguments, "{\"path\":\"[ARGS\xff]\"}"));
+    free(content); free(reason);
+    tool_calls_free(&parsed);
 }
 
 static void test_mistral5_visible_eos(void) {
@@ -18946,7 +19063,7 @@ static void test_render_qwen_chat_prompt_text(void) {
         "{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"command\":{}}},\"strict\":true}";
     char *prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, tool_schemas, &orders, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, tool_schemas, &orders, DS4_THINK_HIGH);
     TEST_ASSERT(prompt != NULL);
     TEST_ASSERT(!strncmp(prompt, "<|im_start|>system\nReasoning effort is set to xhigh.", 52));
     TEST_ASSERT(strstr(prompt, "\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n"
@@ -18961,7 +19078,7 @@ static void test_render_qwen_chat_prompt_text(void) {
 
     /* no tools, thinking off: bare system + user, empty think block */
     prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_NONE);
+        NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_NONE);
     TEST_ASSERT(prompt != NULL);
     TEST_ASSERT(!strcmp(prompt,
         "<|im_start|>system\nYou are terse.<|im_end|>\n"
@@ -18987,13 +19104,13 @@ static void test_qwen_reasoning_effort_levels(void) {
     user.role = xstrdup("user");
     user.content = xstrdup("Hello");
     chat_msgs_push(&msgs, user);
-    char *low = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_LOW);
+    char *low = render_chat_prompt_text_for_syntax(NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_LOW);
     TEST_ASSERT(low && strstr(low, "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief") == low);
     TEST_ASSERT(strstr(low, "<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n") != NULL);
-    char *medium = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_MEDIUM);
+    char *medium = render_chat_prompt_text_for_syntax(NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_MEDIUM);
     TEST_ASSERT(medium && strstr(medium, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n") != NULL);
     TEST_ASSERT(strstr(medium, "<|im_start|>system") == NULL && strstr(medium, "Reasoning effort") == NULL);
-    char *max = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_MAX);
+    char *max = render_chat_prompt_text_for_syntax(NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_MAX);
     TEST_ASSERT(max && !strncmp(max, "<|im_start|>system\nReasoning effort is set to xhigh.", 52));
     free(low);
     free(medium);
@@ -19091,7 +19208,7 @@ static void test_render_qwen_tool_round_trip(void) {
 
     tool_schema_orders orders = make_bash_order();
     char *prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, &orders, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, &orders, DS4_THINK_HIGH);
     TEST_ASSERT(prompt != NULL);
     const char *expected_tail =
         "<|im_start|>user\nrun it<|im_end|>\n"
@@ -19104,7 +19221,7 @@ static void test_render_qwen_tool_round_trip(void) {
     free(prompt);
 
     char *tail = render_live_tool_tail_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, 2, &orders, DS4_THINK_NONE);
+        NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, 2, &orders, DS4_THINK_NONE);
     TEST_ASSERT(tail != NULL);
     TEST_ASSERT(!strcmp(tail,
         "<|im_end|>\n<|im_start|>user\n<tool_response>\nhi\n</tool_response>\n<tool_response>\nsecond\n</tool_response><|im_end|>\n"
@@ -19275,7 +19392,7 @@ static void test_qwen_thinking_visible_text_matches_render(void) {
         user1.content = xstrdup("What is 2+2?");
         chat_msgs_push(&msgs, user1);
         char *prompt_text = render_chat_prompt_text_for_syntax(
-            SERVER_MODEL_SYNTAX_QWEN, &msgs, schemas[i], NULL, DS4_THINK_HIGH);
+            NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, schemas[i], NULL, DS4_THINK_HIGH);
         const char *gen = "<|im_start|>assistant\n<think>\n";
         TEST_ASSERT(strlen(prompt_text) > strlen(gen));
         TEST_ASSERT(!strcmp(prompt_text + strlen(prompt_text) - strlen(gen), gen));
@@ -19300,7 +19417,7 @@ static void test_qwen_thinking_visible_text_matches_render(void) {
         h_user2.content = xstrdup("Thanks!");
         chat_msgs_push(&history, h_user2);
         char *future = render_chat_prompt_text_for_syntax(
-            SERVER_MODEL_SYNTAX_QWEN, &history, schemas[i], NULL, DS4_THINK_HIGH);
+            NULL, SERVER_MODEL_SYNTAX_QWEN, &history, schemas[i], NULL, DS4_THINK_HIGH);
         TEST_ASSERT(strlen(future) > strlen(visible));
         TEST_ASSERT(!memcmp(future, visible, strlen(visible)));
         TEST_ASSERT(!strncmp(future + strlen(visible), "<|im_start|>user\n", 17));
@@ -19342,7 +19459,7 @@ static void test_qwen_checkpoint_suffix_matches_render(void) {
     user.content = xstrdup("run it");
     chat_msgs_push(&msgs, user);
     char *prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_HIGH);
     tool_calls calls = {0};
     tool_call tc = {0};
     tc.name = xstrdup("bash");
@@ -19367,7 +19484,7 @@ static void test_qwen_checkpoint_suffix_matches_render(void) {
     res.content = xstrdup("a.txt");
     chat_msgs_push(&msgs, res);
     char *next = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_QWEN, &msgs, NULL, NULL, DS4_THINK_HIGH);
     TEST_ASSERT(next && live.ptr && !strncmp(next, live.ptr, live.len));
     TEST_ASSERT(!strcmp(next + live.len, "\n<|im_start|>user\n<tool_response>\na.txt\n</tool_response><|im_end|>\n"
                                          "<|im_start|>assistant\n<think>\n"));
@@ -19511,7 +19628,7 @@ static void test_render_glm_chat_prompt_text(void) {
         "{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"command\":{}}},\"strict\":true}";
     char *prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &msgs, tool_schemas, &orders, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_GLM, &msgs, tool_schemas, &orders, DS4_THINK_HIGH);
 
     TEST_ASSERT(prompt != NULL);
     const char *expected =
@@ -19551,7 +19668,7 @@ static void test_render_glm_drops_old_reasoning_without_tools(void) {
     chat_msgs_push(&msgs, user2);
 
     char *prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &msgs, NULL, NULL, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_GLM, &msgs, NULL, NULL, DS4_THINK_HIGH);
     TEST_ASSERT(prompt != NULL);
     TEST_ASSERT(strstr(prompt, "old hidden reasoning") == NULL);
     TEST_ASSERT(strstr(prompt, "<|assistant|><think></think>first answer") != NULL);
@@ -19587,7 +19704,7 @@ static void test_render_glm_preserves_reasoning_with_tools(void) {
 
     tool_schema_orders orders = make_bash_order();
     char *prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &msgs, NULL, &orders, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_GLM, &msgs, NULL, &orders, DS4_THINK_HIGH);
     TEST_ASSERT(prompt != NULL);
     const char *expected =
         "[gMASK]<sop><|system|>Reasoning Effort: High"
@@ -19629,7 +19746,7 @@ static void test_glm_tool_calls_render_matches_template(void) {
     chat_msgs_push(&msgs, tool);
 
     char *canonical = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &msgs, tools, NULL, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_GLM, &msgs, tools, NULL, DS4_THINK_HIGH);
     TEST_ASSERT(canonical != NULL);
     TEST_ASSERT(strstr(canonical, raw_block) != NULL);
     TEST_ASSERT(strstr(canonical, "</think><tool_call>") != NULL);
@@ -19641,7 +19758,7 @@ static void test_glm_tool_calls_render_matches_template(void) {
      * which is what lets a restart replay match the visible key. */
     msgs.v[1].calls.raw_tool_text = xstrdup(raw_block);
     char *raw = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &msgs, tools, NULL, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_GLM, &msgs, tools, NULL, DS4_THINK_HIGH);
     TEST_ASSERT(raw != NULL);
     TEST_ASSERT(!strcmp(raw, canonical));
 
@@ -19667,7 +19784,7 @@ static void test_render_glm_groups_tool_results(void) {
     chat_msgs_push(&msgs, second);
 
     char *prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &msgs, NULL, NULL, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_GLM, &msgs, NULL, NULL, DS4_THINK_HIGH);
     TEST_ASSERT(prompt != NULL);
     const char *observation = strstr(prompt, "<|observation|>");
     TEST_ASSERT(observation != NULL);
@@ -19688,7 +19805,7 @@ static void test_render_glm_groups_tool_results(void) {
     chat_msg_add_tool_call_id(&wrapped, "call_2");
     chat_msgs_push(&anthropic, wrapped);
     prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &anthropic, NULL, NULL, DS4_THINK_HIGH);
+        NULL, SERVER_MODEL_SYNTAX_GLM, &anthropic, NULL, NULL, DS4_THINK_HIGH);
     TEST_ASSERT(prompt != NULL);
     TEST_ASSERT(strstr(prompt,
         "<|observation|><tool_response>one</tool_response>"
@@ -20329,7 +20446,7 @@ static void test_glm_tool_checkpoint_suffix_is_canonical(void) {
     user.content = xstrdup("inspect");
     chat_msgs_push(&prefix_msgs, user);
     char *prompt_text = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &prefix_msgs, tool_schemas,
+        NULL, SERVER_MODEL_SYNTAX_GLM, &prefix_msgs, tool_schemas,
         &orders, DS4_THINK_HIGH);
 
     const char *generated =
@@ -20376,7 +20493,7 @@ static void test_glm_tool_checkpoint_suffix_is_canonical(void) {
     chat_msgs_push(&history_msgs, assistant);
 
     char *future_prompt = render_chat_prompt_text_for_syntax(
-        SERVER_MODEL_SYNTAX_GLM, &history_msgs, tool_schemas,
+        NULL, SERVER_MODEL_SYNTAX_GLM, &history_msgs, tool_schemas,
         &r.tool_orders, DS4_THINK_HIGH);
     TEST_ASSERT(!strcmp(canonical.ptr, future_prompt));
 
@@ -23763,6 +23880,7 @@ static void ds4_server_unit_tests_run(void) {
     test_server_image_embedding_cache();
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
+    test_thinking_loop_period();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
     test_live_continuation_contract();

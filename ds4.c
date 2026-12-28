@@ -23037,8 +23037,12 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
 static void tokenize_span(const ds4_vocab *vocab, const char *p, size_t n, token_vec *out) {
     if (!n) return;
     char *tmp = xmalloc(n + 1);
-    memcpy(tmp, p, n);
-    tmp[n] = '\0';
+    size_t len = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == DS4_LITERAL_MARK && i + 1 < n && (p[i + 1] == ']' || p[i + 1] == '>')) continue;
+        tmp[len++] = p[i];
+    }
+    tmp[len] = '\0';
     bpe_tokenize_text(vocab, tmp, out);
     free(tmp);
 }
@@ -23066,6 +23070,53 @@ static void tokenize_rendered_chat_vocab(const ds4_vocab *vocab, const char *tex
 
 void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *out) {
     tokenize_rendered_chat_vocab(&e->vocab, text, out);
+}
+
+/* Whether the n bytes at s, plus this closing bracket, end with the spelling
+ * of a control token. The same rule as special_token_at(), read backwards. */
+static bool closes_control_token(const ds4_vocab *vocab, const char *s, size_t n, char close) {
+    char word[33];
+    for (size_t k = 1; k < 32 && k <= n && s[n - k] != close; k++) {
+        if (s[n - k] != (close == ']' ? '[' : '<')) continue;
+        int token;
+        size_t len;
+        memcpy(word, s + n - k, k);
+        word[k] = close;
+        word[k + 1] = '\0';
+        if (special_token_at(vocab, word, &token, &len)) return true;
+    }
+    return false;
+}
+
+char *ds4_literal_text(ds4_engine *e, const char *before, size_t before_len,
+                       const char *text, size_t n, size_t *len) {
+    const size_t tail = before_len < 32 ? before_len : 32;
+    char *out = xmalloc(tail + 2 * n + 1);
+    if (tail) memcpy(out, before + before_len - tail, tail);
+    size_t used = tail;
+    for (size_t i = 0; i < n; i++) {
+        if (e && (text[i] == ']' || text[i] == '>') &&
+            closes_control_token(&e->vocab, out, used, text[i])) out[used++] = DS4_LITERAL_MARK;
+        out[used++] = text[i];
+    }
+    used -= tail;
+    memmove(out, out + tail, used);
+    out[used] = '\0';
+    if (len) *len = used;
+    return out;
+}
+
+char *ds4_token_rendered_text(ds4_engine *e, int token, const char *before,
+                              size_t before_len, size_t *len) {
+    size_t n = 0;
+    char *text = ds4_token_text(e, token, &n);
+    if (token >= e->vocab.tiktoken_bpe_min_id) {
+        char *marked = ds4_literal_text(e, before, before_len, text, n, &n);
+        free(text);
+        text = marked;
+    }
+    if (len) *len = n;
+    return text;
 }
 
 void ds4_chat_begin(ds4_engine *e, ds4_tokens *tokens) {

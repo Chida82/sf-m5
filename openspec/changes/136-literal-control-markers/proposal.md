@@ -30,26 +30,32 @@ Flash was not run, but the code is the same.
 
 ## What changes
 
-Port the server part of upstream PR #1431 (open, 1,504 lines added with the
-agent, which this child does not have):
+Not a port of upstream PR #1431 (open, 1,504 lines added), which keeps lists of
+byte ranges next to the text through every parser and stream. Here the text
+itself carries the difference:
 
-1. **Input.** The renderer records which bytes came from a client. Those bytes
-   are tokenized as text; only the markers the renderer writes become control
-   tokens.
-2. **Output.** A tool call starts only where the model produced the control
-   token, not where the text spells it. Needed together with 1: once the model
-   sees the words it will also quote them, and today a quoted `[TOOL_CALLS]` is
-   parsed as a call.
+- Where client text, or the model's own words, spell a control token, the byte
+  `0xFF` goes before the closing bracket. It is never valid in UTF-8.
+- The tokenizer takes `[INST]` as the token and a marked one as words, and drops
+  the byte. The server drops it from everything it sends.
+- Rendered prompts, generated text and disk cache keys use the same rule, so
+  they still compare byte by byte.
 
-The rest of the PR (its v15 prompt layout) changes every prompt and stays out.
+One rule covers the prompt (messages, reasoning, tool results, tool names,
+arguments and descriptions, also behind a JSON `\u005b`), the answer (a call or
+the end of the reasoning only where the model produced the token), stop strings
+and both caches.
 
 ## Impact
 
-- Conversations without such text: same tokens, same bits.
-- Conversations with it: no disk checkpoint, because the cache key is made of
-  bytes and cannot tell the two apart. Reuse in RAM by tokens keeps working.
-- `ds4_server.c`, in the code upstream is changing: a conflict at the sync that
-  brings #1431, to be solved by taking upstream's version.
+- Conversations without such words: same tokens, same bits.
+- Conversations with them keep the disk cache, which #1431 turns off. A
+  checkpoint saved for one before this change is not found again.
+- A client can no longer place `[THINK][/THINK]` or another token by writing it
+  in a message.
+- A trace file can contain the byte `0xFF`.
+- If upstream takes #1431, take its version and delete this one: `ds4_literal_text`,
+  `ds4_token_rendered_text`, `append_literal`, `DS4_LITERAL_MARK`.
 
 ## Not checked
 
