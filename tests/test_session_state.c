@@ -2,6 +2,33 @@
 #include "../ds4.c"
 #include <assert.h>
 
+static void test_mistral5_area_patches(void) {
+    ds4_mistral5_vision_weights vw = {.patch_size = 2, .std = {1, 1, 1}};
+    uint8_t rgb[] = {0,0,0, 50,0,0, 100,0,0, 150,0,0, 200,0,0,
+                     0,0,0, 50,0,0, 100,0,0, 150,0,0, 200,0,0};
+    ds4_image im = {.width = 5, .height = 2, .rgb = rgb};
+    /* INTER_AREA averages 2.5 source pixels per column unless the other axis grows. */
+    float *p = m5_vis_patches(&vw, &im, 2, 2);
+    assert(fabsf(p[0] * 255 - 40) < 1e-4f && fabsf(p[1] * 255 - 160) < 1e-4f);
+    free(p);
+    im.height = 1;
+    p = m5_vis_patches(&vw, &im, 2, 2);
+    assert(fabsf(p[0] * 255 - 30) < 1e-4f && fabsf(p[3] * 255 - 140) < 1e-4f);
+    free(p);
+    im.width = 3;
+    p = m5_vis_patches(&vw, &im, 4, 2);
+    assert(fabsf(p[1] * 255 - 100.f / 3) < 1e-4f && fabsf(p[12] * 255 - 200.f / 3) < 1e-4f);
+    free(p);
+
+    /* At 1280 -> 1288, OpenCV samples column 639 for output column 644. */
+    uint8_t stripe[1280 * 3] = {0};
+    stripe[639 * 3] = 255;
+    im = (ds4_image){.width = 1280, .height = 1, .rgb = stripe};
+    p = m5_vis_patches(&vw, &im, 1288, 2);
+    assert(p[(644 / 2) * 12] == 1.f);
+    free(p);
+}
+
 static void test_vision_prefix(void) {
     ds4_session *s = calloc(1, sizeof(*s));
     assert(s);
@@ -778,6 +805,7 @@ static void test_m5_vis_mm(void) {
 int main(void) {
     /* sf-ablate(tests): the DeepSeek KV snapshot, GPT-2/Qwen tokenizer, GLM, DSpark
      * and Qwen sampling cases tested other models; the generic ones stay. */
+    test_mistral5_area_patches();
     test_vision_prefix();
     test_vision_fingerprint_prefix();
     test_rewind();
