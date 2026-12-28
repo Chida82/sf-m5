@@ -371,6 +371,8 @@ static void test_m5_read_ahead(void) {
     g.ssd_lru_prev = xmalloc(SLOTS * sizeof(int32_t));
     g.ssd_lru_next = xmalloc(SLOTS * sizeof(int32_t));
     g.ssd_layer_slot = xmalloc(3 * NE * sizeof(int32_t));
+    g.ssd_worth = xcalloc(3 * NE, sizeof(double));
+    g.ssd_rank = xmalloc(SLOTS * sizeof(*g.ssd_rank));
     g.ssd_top_idx_host = xmalloc(2 * K * sizeof(int32_t));
     g.ssd_slots_host = xmalloc(2 * K * sizeof(int32_t));
     g.ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g.ssd_early));
@@ -409,7 +411,7 @@ static void test_m5_read_ahead(void) {
     /* The router takes 0, 3 and 5 as guessed, 12 instead of 9. */
     const int32_t real[2 * K] = {3, 0, 12, 5, 5, 3, 0, 12};
     memcpy(g.ssd_top_idx_host, real, sizeof(real));
-    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 2, NULL, NULL, NULL, false, NULL));
+    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 2, NULL, NULL, NULL));
     assert(g.ssd_useful == 2 && g.ssd_misses == 1);
     const uint8_t *u = ds4_gpu_tensor_contents(g.ssd_up_pool), *d = ds4_gpu_tensor_contents(g.ssd_dn_pool);
     for (int i = 0; i < 2 * K; i++) {
@@ -429,9 +431,9 @@ static void test_m5_read_ahead(void) {
     m5_ssd_early_start(&g, &m, &l, 1, 1);
     assert(m5_ssd_early_find(&g, 1, 3));
     up.abs_offset = 0;
-    assert(!m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false, NULL));
+    assert(!m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL));
     assert(g.ssd_layer_slot[NE + 3] < 0);
-    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL, false, NULL));
+    assert(m5_ssd_prepare_layer_from_host(&g, &l, 1, 1, NULL, NULL, NULL));
     assert(u[g.ssd_layer_slot[NE + 3] * UP] == 3);
     assert(m5_ssd_early_end(&g, false));
 
@@ -497,6 +499,8 @@ static void test_m5_paged_cache(bool single_file) {
         g[j].ssd_lru_prev = xmalloc(slots * sizeof(int32_t));
         g[j].ssd_lru_next = xmalloc(slots * sizeof(int32_t));
         g[j].ssd_layer_slot = xmalloc(NE * sizeof(int32_t));
+        g[j].ssd_worth = xcalloc(NE, sizeof(double));
+        g[j].ssd_rank = xmalloc(slots * sizeof(*g[j].ssd_rank));
         g[j].ssd_top_idx_host = ds4_gpu_tensor_contents(g[j].top_idx);
         g[j].ssd_slots_host = xmalloc(T * K * sizeof(int32_t));
         g[j].ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g[j].ssd_early));
@@ -563,7 +567,7 @@ static void test_m5_paged_cache(bool single_file) {
                 /* Whatever the last experts left there, NaN included, must not show. */
                 memset(ds4_gpu_tensor_contents(g[j].moe_h), 0xff, T * K * FE * 4);
                 assert(ds4_gpu_begin_commands());
-                ok = m5_ssd_prepare_layer_from_host(&g[j], &l, 0, t, NULL, t <= 2 ? &up_done : NULL, NULL, false, NULL);
+                ok = m5_ssd_prepare_layer_from_host(&g[j], &l, 0, t, NULL, t <= 2 ? &up_done : NULL, NULL);
                 if (ok && t == T) ok = ds4_gpu_qwen4_moe_build_lists_tensor(g[j].router_logits, g[j].rx, g[j].top_idx, T, K, NE, T) &&
                                        m5_grouped_experts(&g[j], NULL, &l, g[j].rx, T);
                 if (ok && t < T) ok = (up_done || m5_ssd_up(&g[j], g[j].moe_h, g[j].latent, g[j].ssd_slots_gpu, up.type, t, K)) &&
@@ -597,7 +601,7 @@ static void test_m5_paged_cache(bool single_file) {
     /* Eight whole experts in one pass need 128 pages: an error, never a page taken from one of them. */
     static const int32_t many[2 * K] = {1, 2, 3, 5, 6, 7, 9, 10};
     memcpy(p->ssd_top_idx_host, many, sizeof(many));
-    assert(!m5_ssd_prepare_layer_from_host(p, &l, 0, 2, NULL, NULL, NULL, false, NULL));
+    assert(!m5_ssd_prepare_layer_from_host(p, &l, 0, 2, NULL, NULL, NULL));
     assert(failed > 0 && p->ssd_misses > 60);
 
     free(disk);
@@ -661,6 +665,60 @@ static void test_m5_q8_projections(void) {
 
 /* A prompt chunk computes the experts in RAM while the others are read: the
  * result must be that of one group, also after a read that fails. */
+/* Which experts leave the cache first: the least used, in a window that fades. */
+static void test_m5_keep_most_used(void) {
+    enum { SLOTS = 40, NE = 16 };
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    ds4_m5_gpu_graph g = {.ssd_n_slots = SLOTS, .ssd_free_next = SLOTS, .ssd_clock = 5,
+        .ssd_lru_head = -1, .ssd_lru_tail = -1};
+    g.ssd_slot_key = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_slot_lru = xcalloc(SLOTS, sizeof(uint64_t));
+    g.ssd_lru_prev = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_lru_next = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_worth = xcalloc(3 * NE, sizeof(double));
+    g.ssd_rank = xmalloc(SLOTS * sizeof(*g.ssd_rank));
+    assert(DS4_N_EXPERT == NE);
+
+    /* Eight uses in a prompt are worth one after three half lives, and less than
+     * one new use after that. A use in an answer is worth M5_SSD_ANSWER. */
+    const uint32_t eight[NE] = {[1] = 8}, one[NE] = {[2] = 1}, answer[NE] = {[3] = 1};
+    m5_ssd_count_uses(&g, 0, eight, 100);
+    g.ssd_tokens = 2.9 * M5_SSD_HALF;
+    m5_ssd_count_uses(&g, 0, one, 100);
+    m5_ssd_count_uses(&g, 0, answer, 1);
+    assert(g.ssd_worth[1] > g.ssd_worth[2] && g.ssd_worth[3] > g.ssd_worth[1]);
+    assert(fabs(exp2(g.ssd_worth[3] - 2.9) - M5_SSD_ANSWER) < 0.2);
+    g.ssd_tokens = 3.1 * M5_SSD_HALF;
+    m5_ssd_count_uses(&g, 1, one, 100);
+    assert(g.ssd_worth[NE + 2] > g.ssd_worth[1]);
+
+    /* A full cache, some experts equally used, two in use now, one slot empty. */
+    for (int round = 0; round < 200; round++) {
+        g.ssd_lru_head = g.ssd_lru_tail = -1;
+        for (int s = 0; s < SLOTS; s++) {
+            g.ssd_slot_key[s] = (s / NE) << 16 | s % NE;
+            g.ssd_worth[s] = (s * 7 + round * 13) % (round % 2 ? 5 : 41);
+            g.ssd_slot_lru[s] = s == 4 || s == 33 ? g.ssd_clock : 1;
+            m5_ssd_lru_insert_head(&g, s);
+        }
+        g.ssd_slot_key[20] = -1;
+        m5_ssd_line_up(&g);
+        assert(g.ssd_lru_tail == 20);
+        double last = -1, lowest_left = 1e9;
+        int n = 0;
+        for (int32_t s = g.ssd_lru_tail; s >= 0; s = g.ssd_lru_prev[s], n++) {
+            const double worth = s == 20 ? -1 : g.ssd_worth[s];
+            if (n >= NE) { if (s != 4 && s != 33 && worth < lowest_left) lowest_left = worth; continue; }
+            assert(s != 4 && s != 33 && worth >= last);
+            last = worth;
+        }
+        assert(n == SLOTS && lowest_left >= last);
+    }
+    m5_graph_free(&g);
+    g_ds4_shape = saved;
+}
+
 static void test_m5_ram_first(void) {
     enum { SLOTS = 32, NE = 16, K = 4, T = 64, D = 256, BYTES = D * (D / 32 * 17), OUT = T * K * D * 4 };
     const ds4_shape saved = g_ds4_shape;
@@ -696,6 +754,8 @@ static void test_m5_ram_first(void) {
     g.ssd_lru_prev = xmalloc(SLOTS * sizeof(int32_t));
     g.ssd_lru_next = xmalloc(SLOTS * sizeof(int32_t));
     g.ssd_layer_slot = xmalloc(NE * sizeof(int32_t));
+    g.ssd_worth = xcalloc(NE, sizeof(double));
+    g.ssd_rank = xmalloc(SLOTS * sizeof(*g.ssd_rank));
     g.ssd_top_idx_host = ds4_gpu_tensor_contents(g.top_idx);
     g.ssd_slots_host = xmalloc(T * K * sizeof(int32_t));
     g.ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g.ssd_early));
@@ -719,7 +779,7 @@ static void test_m5_ram_first(void) {
         memset(ds4_gpu_tensor_contents(g.ffn_h), 0, OUT);
         down.abs_offset = run == 3 ? 1u << 30 : NE * BYTES;
         assert(ds4_gpu_begin_commands());
-        const bool ok = m5_ssd_prepare_layer_from_host(&g, &l, 0, T, NULL, NULL, NULL, false, &split);
+        const bool ok = m5_ssd_prepare_layer_from_host(&g, &l, 0, T, NULL, NULL, &split);
         assert(ok == (run != 3) && split == (run >= 2));
         assert(g.ssd_misses - misses == (run == 0 ? NE : run == 1 ? 0 : NE / 2));
         ds4_gpu_tensor *rest = ds4_gpu_tensor_view(g.ssd_split_counts, m5_split_counts(T) * 4, m5_split_counts(T) * 4);
@@ -746,7 +806,7 @@ static void test_m5_ram_first(void) {
         const uint64_t misses = g.ssd_misses;
         assert(ds4_gpu_begin_commands());
         up.abs_offset = run == 2 ? 1u << 30 : 0;
-        const bool ok = m5_ssd_prepare_layer_from_host(&g, &l, 0, 2, NULL, run ? &up_done : NULL, NULL, false, NULL);
+        const bool ok = m5_ssd_prepare_layer_from_host(&g, &l, 0, 2, NULL, run ? &up_done : NULL, NULL);
         assert(ok == (run != 2) && up_done == (run == 1 || run == 3) && g.ssd_misses - misses == 2);
         if (!ok) {
             assert(ds4_gpu_end_commands() && g.ssd_layer_slot[1] < 0 && g.ssd_layer_slot[3] < 0);
@@ -813,6 +873,7 @@ int main(void) {
     test_m5_vis_mm();
 #ifndef DS4_NO_GPU
     test_m5_greedy_scores();
+    test_m5_keep_most_used();
     test_m5_read_ahead();
     test_m5_ram_first();
     test_m5_paged_cache(false);

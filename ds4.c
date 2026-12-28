@@ -26182,6 +26182,9 @@ typedef struct {
     int32_t         ssd_lru_head;   /* MRU slot */
     int32_t         ssd_lru_tail;   /* LRU victim slot */
     uint32_t        ssd_free_next;  /* next never-used slot index */
+    double         *ssd_worth;      /* [layers * n_experts], see m5_ssd_count_uses */
+    double          ssd_tokens;     /* read so far, a written one counts as M5_SSD_ANSWER */
+    struct m5_ssd_rank *ssd_rank;   /* [ssd_n_slots], only for m5_ssd_line_up */
     int32_t        *ssd_layer_slot; /* [n_blocks * n_experts] -> slot or -1 */
     int32_t        *ssd_top_idx_host;
     int32_t        *ssd_slots_host;
@@ -29715,6 +29718,8 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_lru_prev);
     free(g->ssd_lru_next);
     free(g->ssd_layer_slot);
+    free(g->ssd_worth);
+    free(g->ssd_rank);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
     ds4_gpu_tensor_free(g->ssd_guess_R);
@@ -30206,39 +30211,61 @@ static bool m5_ssd_read_matrix(const ds4_m5_gpu_graph *g, uint64_t base, uint32_
     return true;
 }
 
-/* When a prompt touches most of the experts, a plain LRU can throw
- * away layer 0 just as the next chunk gets there. Give the least used
- * experts back to the next layer first. This only changes eviction order.
- * All the experts in this chunk still run, including the ones at the tail. */
-static void m5_ssd_retain_hot(ds4_m5_gpu_graph *g, const int32_t *map, uint32_t *counts,
-                              const uint32_t *first_counts, uint32_t ne) {
-    const uint32_t keep = g->ssd_keep_per_layer;
-    if (!keep || keep >= ne) return;
-    uint32_t used = 0, hi = 0;
-    for (uint32_t e = 0; e < ne; e++) {
-        if (first_counts) counts[e] += first_counts[e];
-        used += counts[e] != 0;
-        if (counts[e] > hi) hi = counts[e];
-    }
-    if (used <= keep) return;
+/* Which experts to keep: the ones used most, in a window that fades. A use counts
+ * half after M5_SSD_HALF tokens. An answer waits for every single read, so one of
+ * its tokens counts as M5_SSD_ANSWER of a prompt, for both the uses and the time.
+ * sf-ablate(ssd): replaces upstream's m5_ssd_retain_hot (one chunk) and ssd_freq
+ * (one answer); neither remembers what the messages before had used. */
+#define M5_SSD_HALF   4000.0
+#define M5_SSD_ANSWER 64.0
 
-    /* Find the cutoff frequency without sorting. On a tie keep lower IDs. */
-    uint32_t lo = 1;
-    while (lo < hi) {
-        const uint32_t mid = (lo + hi) / 2;
-        uint32_t above = 0;
-        for (uint32_t e = 0; e < ne; e++) above += counts[e] > mid;
-        if (above <= keep) hi = mid;
-        else lo = mid + 1;
+/* ssd_worth is the log2 of the faded uses plus the time in halvings. Written this
+ * way, it does not change while time passes: only a use updates it. */
+static void m5_ssd_count_uses(ds4_m5_gpu_graph *g, uint32_t il, const uint32_t *counts, uint32_t T) {
+    double *worth = g->ssd_worth + (size_t)il * DS4_N_EXPERT;
+    const double now = g->ssd_tokens / M5_SSD_HALF, weight = T <= 2u ? M5_SSD_ANSWER : 1;
+    for (uint32_t e = 0; e < DS4_N_EXPERT; e++)
+        if (counts[e]) worth[e] = now + log2(exp2(worth[e] - now) + weight * counts[e]);
+}
+
+typedef struct m5_ssd_rank {
+    double  worth;
+    int32_t slot;
+} m5_ssd_rank;
+
+static int m5_ssd_rank_down(const void *a, const void *b) {
+    const double x = ((const m5_ssd_rank *)a)->worth, y = ((const m5_ssd_rank *)b)->worth;
+    return (x < y) - (x > y);
+}
+
+/* Put the experts least worth keeping first in line to be replaced, as many as a
+ * layer can ask for. This only changes the eviction order: slots in use now or
+ * being read stay where they are. */
+static void m5_ssd_line_up(ds4_m5_gpu_graph *g) {
+    m5_ssd_rank *v = g->ssd_rank;
+    int n = 0;
+    for (uint32_t s = 0; s < g->ssd_free_next; s++) {
+        if (g->ssd_slot_lru[s] >= g->ssd_clock) continue;
+        const int32_t key = g->ssd_slot_key[s];
+        v[n++] = (m5_ssd_rank){key < 0 ? -1 : /* empty: a worth is never below zero */
+            g->ssd_worth[(size_t)(key >> 16) * DS4_N_EXPERT + (key & 0xffff)], (int32_t)s};
     }
-    uint32_t ties = keep;
-    for (uint32_t e = 0; e < ne; e++) ties -= counts[e] > lo;
-    for (uint32_t e = 0; e < ne; e++) {
-        if (!counts[e] || counts[e] > lo) continue;
-        if (counts[e] == lo && ties) { ties--; continue; }
-        const int32_t s = map[e];
-        m5_ssd_lru_demote(g, s);
+    const int want = (int)DS4_N_EXPERT;
+    for (int lo = 0, hi = n - 1; n > want && lo < hi;) { /* quickselect: the lowest go in front */
+        const double cut = v[(lo + hi) / 2].worth;
+        int i = lo, j = hi;
+        while (i <= j) {
+            while (v[i].worth < cut) i++;
+            while (v[j].worth > cut) j--;
+            if (i <= j) { const m5_ssd_rank x = v[i]; v[i++] = v[j]; v[j--] = x; }
+        }
+        if (want - 1 <= j) hi = j;
+        else if (want - 1 >= i) lo = i;
+        else break;
     }
+    if (n > want) n = want;
+    qsort(v, (size_t)n, sizeof(*v), m5_ssd_rank_down);
+    for (int i = 0; i < n; i++) m5_ssd_lru_demote(g, v[i].slot);
 }
 
 typedef struct {
@@ -30672,7 +30699,7 @@ static bool m5_ssd_ram_first(ds4_m5_gpu_graph *g, const ds4_layer_weights *l, co
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
 static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
                                            uint32_t il, uint32_t T, const m5_ssd_ahead *ahead,
-                                           bool *up_done, uint32_t *pair_counts, bool first, bool *split) {
+                                           bool *up_done, bool *split) {
     (void)ahead;
     const double t0 = m5_now_ms();
     const uint32_t K = DS4_N_EXPERT_USED;
@@ -30690,9 +30717,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
     /* The CUDA grid has one channel per cache slot. Bound its width by
      * the busiest actual expert, rather than all tokens times top-k. */
-    uint32_t scratch[DS4_MAX_EXPERT];
-    uint32_t *counts = first ? pair_counts : scratch;
-    memset(counts, 0, NE * sizeof(*counts));
+    uint32_t counts[DS4_MAX_EXPERT] = {0};
     g->ssd_max_rows = 1;
     const uint64_t useful = g->ssd_useful;
     if (T <= 2u) for (uint32_t i = 0; i < total; i++) m5_ssd_early_claim(g, il, (uint32_t)top_idx[i], i);
@@ -30707,6 +30732,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             m5_ssd_lru_touch(g, slot);
         }
     }
+    m5_ssd_count_uses(g, il, counts, T);
 
     m5_ssd_miss_job miss_stack[256];
     const uint32_t max_misses = total < NE ? total : NE;
@@ -30734,7 +30760,6 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             victim = (int32_t)(g->ssd_free_next++);
             m5_ssd_lru_insert_head(g, victim);
         } else {
-            /* sf-ablate(ssd): upstream also ranks slots by recent demand (ssd_freq); it saved no reads here, and m5_ssd_fit frees pages in LRU order. */
             for (int32_t s = g->ssd_lru_tail; s >= 0; s = g->ssd_lru_prev[s]) {
                 if (g->ssd_slot_lru[s] < pin_mark) {
                     victim = s;
@@ -30763,9 +30788,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         n_miss++;
     }
 
-    /* A pair fits all experts of this layer. Apply its retention budget once,
-     * after both chunks, without changing the per-chunk execution grid. */
-    if (ok && T >= 64 && !first) m5_ssd_retain_hot(g, layer_map, counts, pair_counts, NE);
+    if (ok && T > 2) m5_ssd_line_up(g); /* one or two rows evict little: once a pass is enough */
     if (ok && split && n_miss) ok = m5_ssd_ram_first(g, l, counts, misses, n_miss, T, split);
     if (ok && (n_miss || early) && T <= 2 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
         ok = m5_ssd_decode(g, l, misses, n_miss, T);
@@ -31053,6 +31076,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->ssd_free_next    = 0;
         const size_t n_ssd_layers = (size_t)g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
         g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
+        g->ssd_worth        = xcalloc(n_ssd_layers * NE, sizeof(double));
+        g->ssd_rank         = xmalloc((size_t)g->ssd_n_slots * sizeof(*g->ssd_rank));
         g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
         g->ssd_slots_host   = xmalloc((size_t)T * K * sizeof(int32_t));
         g->ssd_direct_ptr   = true;
@@ -31226,6 +31251,10 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     const uint32_t last_rows = n_tokens - first_rows;
     if (paired && (!g->ssd_pair_R || last_rows < M5_SSD_PAIR_MIN || last_rows > g->cap_tokens ||
                    all_logits || g->tp_world > 1 || g->vis_span_count || calib)) return false;
+    if (g->ssd_streaming) {
+        g->ssd_tokens += n_tokens * (n_tokens <= 2 ? M5_SSD_ANSWER : 1);
+        if (n_tokens <= 2) m5_ssd_line_up(g);
+    }
     uint32_t T = last_rows;
     const uint32_t start = g->pos;
     const uint32_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
@@ -31333,7 +31362,6 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
      * Only the last chunk can let read-ahead evict this layer's experts. */
     ds4_gpu_tensor *last_R = g->R;
     const uint32_t chunks = paired ? 2u : 1u;
-    uint32_t pair_counts[DS4_MAX_EXPERT];
     const bool early = g->ssd_guess_R && n_tokens <= 2 && g->tp_world <= 1;
     uint32_t guessed = UINT32_MAX; /* layer whose guess is on its way */
     for (uint32_t pass = 0; pass < chunks * g_ds4_m5.n_blocks && ok; pass++) {
@@ -31557,7 +31585,6 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 }
                 m5_ssd_ahead_finish(g, ahead, ok ? T * K : 0);
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done,
-                                                          paired ? pair_counts : NULL, first,
                                                           grouped && !paired ? &split : NULL);
                 if (ok && predict) m5_ssd_ahead_start(g, ahead, &w->layer[next], next, sample * K);
             }
@@ -31830,7 +31857,7 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                 mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
                 mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
                 ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1,
-                                                          NULL, &up_done, NULL, false, NULL);
+                                                          NULL, &up_done, NULL);
                 if (!up_done) ok = ok && m5_ssd_up(g, g->moe_h, g->latent, g->ssd_slots_gpu,
                                                    w->m5_mtp_up_exps->type, 1, K);
                 ok = ok && m5_ssd_down(g, w->m5_mtp_down_exps->type, 1);
