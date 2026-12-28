@@ -203,7 +203,7 @@ timed the doublings. `docs/PERFORMANCE.md` gives the bench commands.
 identical.** No precision is traded for speed: no lower-precision KV cache, no
 approximate kernel, no route that changes a single logit.
 
-Three bug fixes are the exceptions.
+Three bug fixes and a safety net are the exceptions.
 
 - **Images** (`82-vision-f32-tiles`, `134-upstream-pr-review`): the image
   encoder multiplies in F32, because a 16-bit float overflowed on some
@@ -213,6 +213,8 @@ Three bug fixes are the exceptions.
 - **Server requests that spell a control token**, such as `[INST]` in a file
   (`136-literal-control-markers`): the model now reads them as words, where ds4
   takes them as commands. Every other text prompt is unchanged.
+- **A reasoning stuck in a loop** (`137-thinking-loops`): the server closes it
+  and lets the model answer. ds4's server goes on until the output limit.
 
 | Path | Guarantee |
 |---|---|

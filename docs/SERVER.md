@@ -57,6 +57,15 @@ token, such as `[INST]` or `[/THINK]`, reach the model as plain words. A file
 cannot end its own tool result or open a new instruction, and a client cannot
 steer the template by writing these tokens: use the request fields.
 
+A model can get stuck repeating the same passage while it reasons, and go on
+until the output limit. When the reasoning repeats a passage of up to 2,048
+tokens word for word, at least three times and for at least 384 tokens, the
+server adds a short sentence that says so and closes the reasoning; the model
+then answers. The sentence is visible in the reasoning, and the log says
+`closed a reasoning loop`. Answers and tool arguments are left alone, and so is
+a reasoning that goes in circles with different words. `--no-loop-escaping`
+switches this off.
+
 ## Multiple sessions
 
 ```sh

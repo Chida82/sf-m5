@@ -10473,6 +10473,7 @@ struct server {
     int decode_pending;
     int active_generations;
     int mixed_prefill_quantum;
+    bool loop_escaping;
     int idle_prefill_quantum;   /* the engine's prefill cap, wide chunks while nothing generates */
     int last_prefill_slot;
     pthread_mutex_t mu;
@@ -12511,6 +12512,19 @@ static bool thinking_tail_ends_with(const thinking_state *st, const char *s) {
     return st->tail_len >= n && !memcmp(st->tail + st->tail_len - n, s, (size_t)n);
 }
 
+/* The length of the passage that the last tokens repeat word for word, or 0: at
+ * least three copies and 384 tokens. The first and last copy may be incomplete.
+ * Same rule as ds4-agent's agent_thinking_period. */
+static int thinking_loop_period(const int *v, int n) {
+    if (n < 384) return 0;
+    for (int p = 1; p <= 2048 && p <= n / 3; p++) {
+        if (v[n - 1] != v[n - 1 - p]) continue;
+        const int span = p * 3 > 384 ? p * 3 : 384;
+        if (!memcmp(v + n - span, v + n - span + p, (size_t)(span - p) * sizeof(*v))) return p;
+    }
+    return 0;
+}
+
 static void thinking_state_feed(thinking_state *st, const char *p, size_t len) {
     if (!st || !p) return;
     const char *open = syntax_think_open(st->syntax);
@@ -14284,6 +14298,10 @@ decode_again:
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
     size_t think_recovery_scan_from = 0;
+    int think_from = -1; /* session position where the open reasoning starts */
+    int next_loop_check = 0;
+    ds4_tokens forced = {0}; /* tokens to emit instead of sampling */
+    int forced_pos = 0;
     dsml_decode_tracker dsml_tracker;
     dsml_decode_tracker_init(&dsml_tracker);
     dsml_tracker.model_syntax = j->req.model_syntax;
@@ -14308,8 +14326,38 @@ decode_again:
         if (greedy_tool_syntax) {
             temperature = 0.0f;
         }
+        if (!thinking.inside) think_from = -1;
+        else if (think_from < 0) think_from = ds4_session_pos(slot->session);
+        if (forced_pos == forced.len) forced.len = forced_pos = 0;
+        /* A reasoning that repeats itself would go on until the output limit.
+         * Add a sentence that says so and close it: the model answers from what
+         * it has. Wait for a whole UTF-8 character. */
+        if (s->loop_escaping && think_from >= 0 && !forced.len && completion >= next_loop_check &&
+            j->req.kind == REQ_CHAT && !j->req.ignore_eos &&
+            utf8_stream_safe_len(text.ptr, 0, text.len, false) == text.len) {
+            next_loop_check = completion + 32;
+            const ds4_tokens *all = ds4_session_tokens(slot->session);
+            const int period = thinking_loop_period(all->v + think_from, all->len - think_from);
+            if (period) {
+                buf exit_text = {0};
+                buf_puts(&exit_text, "\n\nWait, I'm stuck in a loop and I need to stop repeating myself immediately.");
+                buf_puts(&exit_text, syntax_think_close(j->req.model_syntax));
+                ds4_tokenize_rendered_chat(s->engine, exit_text.ptr, &forced);
+                buf_free(&exit_text);
+                if (forced.len >= max_tokens - completion) {
+                    forced.len = 0; /* no room left for an answer */
+                } else {
+                    server_log(DS4_LOG_WARNING,
+                               "ds4-server: chat ctx=%s closed a reasoning loop of %d tokens after %d generated tokens",
+                               ctx_span, period, completion);
+                    trace_event(s, trace_id, "reasoning loop: period=%d gen=%d forced=%d",
+                                period, completion, forced.len);
+                }
+            }
+        }
+        const bool forcing = forced_pos < forced.len;
         const int eos_token = ds4_token_eos(s->engine);
-        int token = j->req.ignore_eos ?
+        int token = forcing ? forced.v[forced_pos++] : j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
             ds4_session_sample(slot->session, temperature, top_k,
@@ -14331,7 +14379,7 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
+        if (!s->batched_mode && !forcing &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
@@ -14355,7 +14403,7 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (s->batched_mode && s->qwen4_batch_mtp && !forcing &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
                    (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
                    getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
@@ -14616,6 +14664,7 @@ decode_again:
         }
         if (stop_decode) break;
     }
+    ds4_tokens_free(&forced);
     server_generation_leave(s);
 
     if (job_cancelled(j)) {
@@ -15819,6 +15868,7 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    bool loop_escaping;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -15957,6 +16007,7 @@ static server_config parse_options(int argc, char **argv) {
         .default_tokens = 393216,
         .tool_memory_max_ids = DS4_TOOL_MEMORY_DEFAULT_MAX_IDS,
         .mixed_prefill_quantum = 128,
+        .loop_escaping = true,
     };
     c.kv_cache = kv_cache_default_options();
 
@@ -16040,6 +16091,8 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.loop_escaping = false;
         } else if (!strcmp(arg, "--log-max-mb")) {
             c.log_max_bytes = (uint64_t)parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg) << 20;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
@@ -16274,6 +16327,7 @@ int main(int argc, char **argv) {
     s.batched_mode = cfg.batched_sessions > 0;
     s.qwen4_batch_mtp = false;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
+    s.loop_escaping = cfg.loop_escaping;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
@@ -16501,6 +16555,20 @@ static void test_batched_prefill_round_robin(void) {
     slots[0].prefill_waiting = false;
     slots[2].prefill_waiting = false;
     TEST_ASSERT(server_next_prefill_slot_locked(&s) == -1);
+}
+
+static void test_thinking_loop_period(void) {
+    static int t[3 * 2048 + 32];
+    const int periods[] = {1, 13, 608, 2048};
+    for (size_t i = 0; i < sizeof(periods) / sizeof(*periods); i++) {
+        const int p = periods[i], n = 3 * p > 384 ? 3 * p : 384;
+        for (int j = 0; j < n + 31; j++) t[j] = j % p;
+        TEST_ASSERT(!thinking_loop_period(t, n - 1));
+        TEST_ASSERT(thinking_loop_period(t, n) == p);
+        TEST_ASSERT(thinking_loop_period(t + 13, n + 18) == p);
+        t[n - 2] = -1; /* one different token: not a loop */
+        TEST_ASSERT(!thinking_loop_period(t, n));
+    }
 }
 
 static void test_mixed_prefill_quantum_option(void) {
@@ -23812,6 +23880,7 @@ static void ds4_server_unit_tests_run(void) {
     test_server_image_embedding_cache();
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
+    test_thinking_loop_period();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
     test_live_continuation_contract();

@@ -1395,6 +1395,100 @@ def test_mtp_drafted_stop_token(tmp: str) -> None:
         print(f"[PASS] mtp_drafted_stop_token ({label}): {', '.join(backends)}")
 
 
+def test_mistral5_thinking_loop(tmp: str) -> None:
+    """A reasoning that repeats itself is closed with a sentence, and the model
+    then answers. The model here reasons "xyzxyz..." without an end, and its MTP
+    head always drafts the right token."""
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mistral5_thinking_loop (sf-m5-server not built)")
+        return
+    x, y, z = (64 + ord(c) for c in "xyz")
+    chain = [(34, x), (x, y), (y, z), (z, x), (35, 129), (129, 2)]
+    gguf = os.path.join(tmp, "loop.gguf")
+    cfg = m5c.mini_config(with_mtp=True)
+    tensors = m5c.make_synthetic_weights(cfg)
+    dim = cfg["dim"]
+    for _, arr, _ in tensors.values():
+        arr[:] = array.array("f", [0.0]) * len(arr)
+    for name in ("output_norm", "mtp.enorm", "mtp.shared_head_norm"):
+        tensors[name + ".weight"][1][:] = array.array("f", [1.0]) * dim
+    for i, (src, dst) in enumerate(chain):
+        tensors["token_embd.weight"][1][src * dim + i] = 1.0
+        tensors["output.weight"][1][dst * dim + i] = 2.0
+        tensors["mtp.eh_proj.weight"][1][i * 2 * dim + i] = 1.0
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens(cfg["vocab_size"]))
+    for name, (shape, arr, _) in tensors.items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, arr.tobytes())
+    w.write(gguf)
+
+    sentence = "\n\nWait, I'm stuck in a loop and I need to stop repeating myself immediately."
+    for extra in [], ["--mtp-timing"], ["--batched-session", "2"], ["--no-loop-escaping"]:
+        port = _free_port()
+        base = f"http://127.0.0.1:{port}/v1"
+        cmd = [DS4_SERVER_BIN, "--cpu", "-m", gguf, "--ctx", "2048", "--host", "127.0.0.1", "--port", str(port), *extra]
+        env = dict(os.environ, DS4_LOCK_FILE=os.path.join(tmp, "loop.lock"))
+        with tempfile.TemporaryFile(mode="w+") as log:
+            proc = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+            try:
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        log.seek(0)
+                        raise RuntimeError(log.read())
+                    try:
+                        _http_json(base + "/models")
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    raise RuntimeError("sf-m5-server did not become ready")
+
+                def ask(messages: list, max_tokens: int) -> tuple:
+                    r = _http_json(base + "/chat/completions", {
+                        "model": "mistral-5-mini", "messages": messages, "think": True,
+                        "reasoning_effort": "low", "temperature": 0.0, "max_tokens": max_tokens})
+                    c = r["choices"][0]
+                    return c["message"].get("reasoning_content"), c["message"]["content"], c["finish_reason"], r["usage"]
+
+                turn = [{"role": "user", "content": "Q"}]
+                reasoning, content, finish, usage = ask(turn, 600)
+                if extra == ["--no-loop-escaping"]:
+                    assert (reasoning, content or "", finish) == ("xyz" * 200, "", "length"), (reasoning, content, finish)
+                    continue
+                # The check runs every 32 tokens and needs 384 of them. MTP
+                # accepts two at a time, so it can land one token later.
+                passage = reasoning.removesuffix(sentence)
+                assert passage != reasoning and 384 <= len(passage) <= 385, (extra, reasoning)
+                assert passage == ("xyz" * 129)[:len(passage)] and (content, finish) == ("A", "stop"), (extra, content, finish)
+                # The next turn continues from the same tokens.
+                total = usage["total_tokens"]
+                turn += [{"role": "assistant", "content": "A", "reasoning_content": reasoning}, {"role": "user", "content": "Z"}]
+                usage = ask(turn, 1)[3]
+                assert usage["prompt_tokens_details"]["cached_tokens"] == total, (extra, total, usage)
+                # Without room for the sentence and an answer, nothing is added.
+                assert ask([{"role": "user", "content": "Y"}], 400)[:3] == (("xyz" * 134)[:400], "", "length")
+
+                data = {"model": "mistral-5-mini", "messages": [{"role": "user", "content": "S"}], "think": True,
+                        "stream": True, "reasoning_effort": "low", "temperature": 0.0, "max_tokens": 600}
+                req = urllib.request.Request(base + "/chat/completions", data=json.dumps(data).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    deltas = [c["delta"] for line in resp.read().decode("utf-8").splitlines() if line.startswith("data: {")
+                              for c in json.loads(line[6:]).get("choices", [])]
+                got = ["".join(d.get(k) or "" for d in deltas) for k in ("reasoning_content", "content")]
+                assert got == [reasoning, "A"], (extra, got)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=30)
+            log.seek(0)
+            err = log.read()
+            assert ("closed a reasoning loop of 3 tokens" in err) == (extra != ["--no-loop-escaping"]), err
+            if extra == ["--mtp-timing"]:
+                cycles, accepted = map(int, re.search(r"MTP stats: cycles=(\d+) accepted=(\d+)", err).groups())
+                assert 0 < accepted == cycles, err
+    print("[PASS] mistral5_thinking_loop (closed, with MTP, batched, streamed, cache reuse, switched off)")
+
+
 def test_mistral5_visible_eos(tmp: str) -> None:
     """Visible checkpoints stop just before </s>, including on disk. The user
     and the model both write words that spell a control token: they stay words."""
@@ -1802,6 +1896,7 @@ def main() -> None:
         test_mtp_speculative_parity(tmp)
         test_mtp_drafted_stop_token(tmp)
         test_mistral5_visible_eos(tmp)
+        test_mistral5_thinking_loop(tmp)
         test_vision_multimodal_parity(tmp)
         test_invalid_vision_outputs(tmp)
         test_tensor_parallel_parity(tmp)
