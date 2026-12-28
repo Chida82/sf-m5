@@ -29,19 +29,21 @@ adapt to your model and hardware, not a product that covers every setup. This
 fork pushes both ideas to the end: one model family, one backend, and nothing
 else in the tree. Code for other models, other GPU backends and the bundled
 agent is deleted, not hidden behind flags. At the merge-base upstream tracks
-3,537 files and about 352,000 lines of C, Objective-C and Metal; this tree
-tracks 225 files and about 217,000 lines. The result is a source tree small
+3,560 files and about 357,000 lines of C, Objective-C and Metal; this tree
+tracks 373 files, 127 of them notes on past changes in `openspec/`, and about
+225,000 lines. The result is a source tree small
 enough that a person, or an LLM, can load it and see how Mistral 5 actually
 runs, which makes it cheap to try an idea, measure it and keep or drop it.
 
 Metal is the only GPU backend because the only hardware this fork is developed
 and tested on is an Apple M5 Max.
 
-Most of the work has gone into Nano: its decode, its built-in MTP draft, its
-prefill and its speed at long context. Flash shares every kernel with Nano, so
-it inherits whatever helps a shared kernel, and its SSD streaming path has
-changes of its own. None of it changed what the model writes: every speed-up keeps the output bit for bit identical
-(see "Speed without changing the output" below).
+The work on Nano went into its decode, its built-in MTP draft, its prefill and
+its speed at long context. Flash shares every kernel with Nano, so it inherits
+whatever helps a shared kernel; its own work went into SSD streaming: which
+weights to read, when, and which to keep in RAM. None of it changed what the
+model writes: every speed-up keeps the output bit for bit identical (see "Speed
+without changing the output" below).
 
 ## Speed
 
@@ -49,9 +51,9 @@ changes of its own. None of it changed what the model writes: every speed-up kee
 > one machine: an Apple **M5 Max with 128 GB** of unified memory, with the
 > GGUFs on its internal SSD. Other Macs will give different absolute numbers.
 
-Both models are the `-best` files (Q8_0 dense weights, MXFP4 routed experts).
-Nano runs resident; Flash runs with `--ssd-streaming` and the automatic expert
-cache (62.08 GiB, 5698 experts), as `sfctl` serves it.
+Both models have Q8_0 dense weights and MXFP4 routed experts. Nano is `nano-best`
+and stays in RAM. Flash is `flash-live`: it does not fit in 128 GB, so it runs with
+`--ssd-streaming` and the automatic expert cache, 72-73 GiB here.
 
 ### Nano, against ds4
 
@@ -59,125 +61,127 @@ Same GGUF, same flags, upstream's own bench and CLI:
 
 | Measurement | ds4 t/s | sf t/s | sf vs ds4 |
 |---|---:|---:|---:|
-| *commit* | `dd23541` | `4ac0e84` | *+ is better* |
-| prefill, first 2048 tokens | 1232.8 | 1710.0 | +38.7% |
-| prefill, +2048 to context 4096 | 1151.2 | 1632.8 | +41.8% |
-| prefill, +4096 to context 8192 | 1119.5 | 1589.2 | +41.9% |
-| prefill, +8192 to context 16384 | 1096.7 | 1511.1 | +37.8% |
-| prefill, +16384 to context 32768 | 1056.7 | 1456.3 | +37.8% |
-| prefill of a 119,385-token prompt | 956.0 | 1331.6 | +39.3% |
-| decode after a 1,843-token prompt | 68.5 | 76.4 | +11.6% |
-| decode after a 7,346-token prompt | 66.8 | 74.3 | +11.1% |
-| decode after a 7,346-token prompt with `--mtp` | 77.2 | 89.5 | +15.9% |
-| decode after a 29,599-token prompt | 63.2 | 73.1 | +15.6% |
-| decode after a 60,080-token prompt | 54.3 | 67.6 | +24.3% |
-| decode after a 119,385-token prompt | 50.1 | 69.0 | +37.9% |
-| decode after a 119,385-token prompt with `--mtp` | 55.8 | 79.0 | +41.5% |
-| short code prompt, decode | 69.7 | 78.3 | +12.4% |
-| short code prompt, decode with `--mtp` | 80.7 | 94.4 | +16.9% |
-| short prose prompt, decode | 69.6 | 78.2 | +12.2% |
-| short prose prompt, decode with `--mtp` | 79.7 | 93.2 | +16.9% |
+| *commit* | `f2593ef` | `0a0363c` | *+ is better* |
+| prefill, first 2,048 tokens | 1,490 | 1,704 | +14% |
+| prefill, +2,048 to context 4,096 | 1,444 | 1,634 | +13% |
+| prefill, +4,096 to context 8,192 | 1,438 | 1,595 | +11% |
+| prefill, +8,192 to context 16,384 | 1,379 | 1,515 | +10% |
+| prefill, +16,384 to context 32,768 | 1,316 | 1,455 | +11% |
+| prefill of a 119,385-token prompt | 1,235 | 1,366 | +11% |
+| answer after a 1,843-token prompt | 67.4 | 78.7 | +17% |
+| answer after 7,346 tokens | 66.7 | 76.0 | +14% |
+| the same with `--mtp` | 77.5 | 95.2 | +23% |
+| answer after 29,599 tokens | 65.8 | 74.4 | +13% |
+| answer after 60,080 tokens | 65.3 | 74.2 | +14% |
+| answer after 119,385 tokens | 63.0 | 71.5 | +13% |
+| the same with `--mtp` | 70.4 | 85.0 | +21% |
+| short question, code | 69.8 | 80.5 | +15% |
+| the same with `--mtp` | 82.5 | 102.1 | +24% |
+| short question, prose | 69.9 | 80.6 | +15% |
+| the same with `--mtp` | 84.1 | 102.2 | +22% |
 
 Where it comes from (numbers in brackets are changes in
 `openspec/changes/archive`):
-- **Prefill, about +40%.** The routed experts, about half of the prefill,
-  build their operands in SIMD-group registers, and attention reads each K/V
-  row once for four heads (`86`). The MoE router, an F32 3072x512 matrix in
-  every layer, is read once for 64 tokens instead of once per token (`70`).
-- **Decode, +11-12% up to 8K tokens.** Fewer launches and fewer passes over
-  memory per token: the q, k and v convolutions of the gated delta layers in
-  one launch, the MoE shortcut and the mixer residual read in one launch, the
-  residual read with 1024 threads (`94`), the command buffer committed every
-  fourth layer, and a cheaper sampler (top-k walk, min-p short list). Below
-  2048 tokens the unused queries of the sparse attention index are skipped
-  (`96`).
-- **Long context, up to +38%.** The sparse attention index scores every past
-  token for each new one, so its cost grows with the context. Scoring and
-  top-k now use the whole GPU (`88`).
-- **MTP, +16-17%, and +42% at 119K tokens.** On top of the decode gains, the
-  draft scores only the first 131072 vocabulary rows for its argmax, and the
-  MTP predictor cache is filled during prefill instead of after it.
+- **Answers, +13 to +17%.** Fewer launches and fewer passes over memory per token: the q, k
+  and v convolutions of the gated delta layers in one launch, the MoE shortcut and the
+  mixer residual read in one launch, the residual read with 1024 threads (`94`), the
+  command buffer committed every fourth layer, the expert weights multiplied four rows
+  at a time (`116`), and a cheaper sampler. Below 2048 tokens the unused queries of the
+  sparse attention index are skipped (`96`).
+- **Answers with `--mtp`, +21 to +24%.** On top of that, the draft scores only the first
+  131072 vocabulary rows for its argmax, and the MTP predictor cache is filled during
+  prefill instead of after it.
+- **Prefill, +10 to +14%.** The routed experts build their operands in SIMD-group registers,
+  attention reads each K/V row once for four heads (`86`), and the MoE router is read
+  once for 64 tokens instead of once per token (`70`).
+- **Long context.** The sparse attention index scores every past token for each new one:
+  scoring and top-k use the whole GPU (`88`).
 
-### Flash, against ds4
+The margin on prefill and on long context was larger on 24 December, about 40%, against
+ds4 `dd23541`. Since then ds4 has written its own version of the same ideas: its
+119,385-token prompt went from 956 to 1,235 t/s and the answer after it from 50.1 to
+63.0.
 
-| Measurement | ds4 t/s | sf t/s | sf vs ds4 |
+### Flash, one drive
+
+ds4 does not read `flash-live`, so there is no ds4 column of today. The table of 24
+December is next to the new one: there both programs read `flash-best`, and ds4 has
+improved Flash since (`8d096bd`). The short questions are new, so they have no old value.
+
+| Measurement | ds4, 24 Dec | sf, 24 Dec | sf now | now vs 24 Dec |
+|---|---:|---:|---:|---:|
+| *commit* | `dd23541` | `4ac0e84` | `0a0363c` | *+ is better* |
+| prefill, first 2,048 tokens | 171.3 | 185.3 | 200.7 | +8% |
+| prefill, +2,048 to context 4,096 | 240.8 | 289.0 | 390.6 | +35% |
+| prefill, +4,096 to context 8,192 | 261.9 | 332.2 | 382.8 | +15% |
+| prefill, +8,192 to context 16,384 | 260.8 | 358.7 | 376.1 | +5% |
+| prefill, +16,384 to context 32,768 | 252.7 | 351.8 | 368.8 | +5% |
+| answer after a 1,843-token prompt | 14.1 | 15.1 | 20.7 | +37% |
+| answer after 7,346 tokens | 13.8 | 14.6 | 20.1 | +38% |
+| short question, code | | | 18.5 | |
+| the same with `--mtp` | | | 22.3 | |
+| short question, prose | | | 18.6 | |
+| the same with `--mtp` | | | 23.3 | |
+
+What changed since that table:
+- **A file without the weights that cannot matter** (`118`, `128`, `130`). One expert in
+  four has many weights that are zero, or are later multiplied by zero. In `flash-live`
+  they are not there: they are neither read, nor kept, nor computed. The rows of `up`
+  (`118`): answers +7 to +10%, follow-up turns +12 to +17%. The columns of `down` too
+  (`128`): another +7 to +8% and +11 to +17%.
+- **The experts used most stay in RAM** (`139`). When the RAM is full, the expert to
+  forget is the one used least in a window that fades, over all the messages and answers
+  of a chat. Before, it was the one not used for the longest time, however much the chat
+  had needed it.
+- **Reads from one queue, without the file cache of macOS** (`138`). macOS kept a second
+  copy of what the engine read, in RAM it then had to free. With a small expert cache the
+  reads still use it. `138` and `139` together, on the server in a warm chat: messages
+  of 255 to 277 tokens +81%, of 539 to 557 +61%, answers +42%.
+- **Reading ahead** (`120`). While the GPU runs a layer, the experts the next one will
+  probably choose are already being read: answers +6 to +15%.
+- **Experts used as they arrive** (`110`, `112`). The GPU starts from the experts already
+  in RAM, also when it checks an MTP draft: follow-up turns +3 to +20%. `--mtp`, which
+  gave nothing on Flash, now gives +21 to +25%.
+- **Larger default cache** (`108`). 11 GiB kept aside for a prefill path that Mistral 5
+  does not use now hold experts: answers +9 to +13%.
+
+### Flash, with a second drive
+
+With a copy of `flash-live` on an external SSD the experts are read from both drives
+(`--ssd-streaming-copy`, `docs/SSD_STREAMING.md`, "A second drive"). The internal SSD
+alone gives 13.8 GB/s, with a PCIe 5 SSD in a Thunderbolt 5 case 20.2. The output is the
+same bit for bit.
+
+| Measurement | one drive t/s | two drives t/s | |
 |---|---:|---:|---:|
-| *commit* | `dd23541` | `4ac0e84` | *+ is better* |
-| prefill, first 2048 tokens | 171.3 | 185.3 | +8.2% |
-| prefill, +2048 to context 4096 | 240.8 | 289.0 | +20.0% |
-| prefill, +4096 to context 8192 | 261.9 | 332.2 | +26.8% |
-| prefill, +8192 to context 16384 | 260.8 | 358.7 | +37.5% |
-| prefill, +16384 to context 32768 | 252.7 | 351.8 | +39.2% |
-| decode after a 1,843-token prompt | 14.1 | 15.1 | +7.0% |
-| decode after a 7,346-token prompt | 13.8 | 14.6 | +5.7% |
-| short code prompt, decode | 13.5 | 14.0 | +4.1% |
-| short code prompt, decode with `--mtp` | 13.5 | 13.9 | +2.7% |
+| prefill, first 2,048 tokens | 200.7 | 275.5 | +37% |
+| prefill, +2,048 to context 4,096 | 390.6 | 378.3 | -3% |
+| prefill, +4,096 to context 8,192 | 382.8 | 385.7 | +1% |
+| prefill, +8,192 to context 16,384 | 376.1 | 379.8 | +1% |
+| prefill, +16,384 to context 32,768 | 368.8 | 372.5 | +1% |
+| answer after a 1,843-token prompt | 20.7 | 21.6 | +4% |
+| answer after 7,346 tokens | 20.1 | 20.6 | +2% |
+| short question, code | 18.5 | 20.4 | +10% |
+| the same with `--mtp` | 22.3 | 25.1 | +13% |
+| short question, prose | 18.6 | 20.4 | +10% |
+| the same with `--mtp` | 23.3 | 26.2 | +12% |
 
-- **Prefill.** Flash gets the kernels of Nano's prefill. When a prompt adds
-  8192 tokens or more, as in the last two prefill rows, two chunks run at each
-  layer before the next one, so fewer experts are read twice from the SSD
-  (`92`).
-- **Decode.** The GPU keeps working while the CPU waits for the router (`90`),
-  and the residual is read with 1024 threads (`94`). Most of the time still
-  goes into reading missing experts from the SSD, which hides much of what the
-  shared kernels save.
-- **MTP** (`110`, after the table's commit). The check of a draft uses each expert
-  as it arrives from the SSD, instead of waiting for all of them. On the server
-  with the options of `sfctl` and the live-expert file of `118`, at the default
-  sampling, 400 tokens, mean of three seeds:
+A chat on the server (`--mtp`, 70 GB of experts, a 32K context): eight messages, answers
+of 64 tokens. The speed of a message counts everything up to the first token of the
+answer:
 
-  | Answer | plain t/s | `--mtp` t/s | |
-  |---|---:|---:|---:|
-  | code | 17.4 | 20.9 | +20% |
-  | English prose | 18.4 | 21.3 | +16% |
-  | Italian prose | 17.6 | 20.1 | +14% |
-  | after a prompt of 7,000 tokens | 14.9 | 17.5 | +18% |
-- **Live-expert file** (`118` and `128`, after the table's commit). One expert in
-  four has many weights that are zero, or are later multiplied by zero. With a
-  file made once (`docs/SSD_STREAMING.md`) they are neither read, nor kept, nor
-  computed. `118` skips the rows of `up`: +7 to +10% on answers, +12 to +17% on
-  follow-up turns. `128` skips the columns of `down` too: another +7 to +8% on
-  answers and +11 to +17% on follow-up turns. On the server with `--mtp`, two
-  seeds: code 19.7 -> 22.3 tokens/s, English prose 20.5 -> 22.6, Italian
-  20.5 -> 22.6.
-- **Larger default cache** (`108`, after the table's commit). 11 GiB kept aside
-  for a prefill path that Mistral 5 does not use now hold experts: 70 GiB instead
-  of 59 at `--ctx 131072`. Answers of 700 tokens, one run each: code 14.5 -> 15.9
-  tokens/s, prose 15.4 -> 17.4, same texts.
-- **Follow-up turns** (`112`, after the table's commit). The GPU computes the
-  experts already in RAM while the others are read. Turns added to a warm chat,
-  mean of two runs: 256 tokens +4%, 512 +3%, 1,024 +11%, 2,048 +20%.
-- **Reading ahead** (`120`, after the table's commit). While the GPU runs a
-  layer, the experts the next one will probably choose are already being read.
-  On the server with the options of `sfctl` (6400 experts, `--mtp`, 128K
-  context), greedy, the same text before and after, two runs each way:
+| Measurement | one drive t/s | two drives t/s | |
+|---|---:|---:|---:|
+| first message, 2,077 tokens, RAM empty | 187.5 | 238.0 | +27% |
+| messages of 255 to 277 tokens | 127.5 | 152.0 | +19% |
+| messages of 539 to 557 tokens | 179.8 | 200.7 | +12% |
+| messages of 1,063 to 2,077 tokens | 245.0 | 245.3 | +0% |
+| answers | 26.4 | 27.3 | +3% |
 
-  | Answer | before t/s | after t/s | |
-  |---|---:|---:|---:|
-  | 24 tokens after a new prompt (8 prompts) | 12.6 | 14.5 | +15% |
-  | 256 tokens, code | 15.2 | 16.6 | +9% |
-  | 256 tokens, English prose | 15.9 | 16.9 | +6% |
-  | 256 tokens, Italian prose | 16.6 | 18.4 | +11% |
-- **Which experts stay in RAM** (`139`, after the table's commit). When the RAM is
-  full, the expert to forget is the one used least in a window that fades, over all
-  the messages and answers of a chat. Before, it was the one not used for the longest
-  time, however much the chat had needed it.
-- **Reads without the file cache, and from a second drive** (`138`, after the table's
-  commit). macOS kept a second copy of what the engine read, in RAM it then had to
-  free: with a large expert cache the reads skip it, with a small one they still use
-  it. And with a copy of the GGUF on an external SSD (`--ssd-streaming-copy`,
-  `docs/SSD_STREAMING.md`) both drives read, from a single queue: 13.8 GB/s with one,
-  20.2 with two. `138` and `139` together, on the server with 70 GB of experts and
-  `--mtp`, greedy, the same text in every run:
-
-  | | before t/s | one drive | | two drives | |
-  |---|---:|---:|---:|---:|---:|
-  | messages of 255 to 277 tokens in a warm chat | 77 | 139 | +81% | 174 | +126% |
-  | messages of 539 to 557 tokens | 121 | 195 | +61% | 227 | +88% |
-  | messages of 1,063 to 2,077 tokens | 239 | 283 | +18% | 279 | +17% |
-  | first message, 2,077 tokens, RAM empty | 181 | 191 | +6% | 247 | +36% |
-  | answers in that chat | 20.0 | 28.4 | +42% | 29.1 | +46% |
-  | answers to short questions, each on a new subject | 18.9 | 20.3 | +7% | 21.5 | +14% |
+The second drive counts while the experts are not in RAM yet: the first message, short
+messages, an answer on a new subject. With the RAM empty, the first word of the answer to
+a short question comes after 3.7-3.8 s instead of 4.6-4.9. Long prompts gain nothing, because
+there the GPU sets the pace. The `m5-flash` service reads from one drive.
 
 ### Memory for the context
 
@@ -192,29 +196,34 @@ affected. The decode rows above do not cross a doubling.
 
 ### How it was measured
 
-On 2026-12-24, ds4 at the merge-base `dd23541` against this child at `main`
-`4ac0e84`, both built with `make`:
+On 2026-12-28, this child at `0a0363c` and, for Nano, ds4 at the merge-base
+`f2593ef`, both built with `make`. `speed-bench/readme-20261228/measure.sh` has
+every command:
 - The prefill rows up to 32768 use the bench (`ds4-bench`, `sf-m5-bench`) on
   *I Promessi Sposi*, with frontiers from 2048 to 32768 doubling and
   `--gen-tokens 0`. Each row is the speed of the tokens added since the
   previous frontier.
-- The decode rows use the CLI (`--nothink --temp 0 -n 256 --ctx 40960`, and
+- The answer rows use the CLI (`--nothink --temp 0 -n 256 --ctx 40960`, and
   `--ctx 140000` for the two longest prompts): the first 6.8, 27, 108, 219 and
-  438 KB of the same text as prompts, and two short prompts, an LRU cache in C
+  438 KB of the same text as prompts, and two short questions, an LRU cache in C
   for code and a B-tree explanation for prose. The rows give the CLI's own
   speed. The 119,385-token prefill row comes from the same runs.
-- Runs alternate ds4, sf, sf, ds4. Nano's prefill rows up to 32768 are the
-  mean of four runs per build, every other row the mean of two. A build's runs
-  agreed within 7% on every prefill row and within 2% on every decode row.
+- Runs alternate: ds4, sf, sf, ds4 on Nano, and one drive, two, two, one on
+  Flash. Every row is the mean of two runs, except those of the prompts of 60,080
+  and 119,385 tokens, which have one run per program. The two runs agreed within
+  4% on every prefill row and within 5% on every answer row.
+- The chat is `speed-bench/readme-20261228/chat.py`, in the same order; its runs
+  agreed within 10%.
 - `fanboost` was running with its thermal protection active, so the fans go
   to full speed above 85 °C and back to Apple's curve below 75 °C, as in the
   other StarForge children. Runs followed each other with no cool-down; after
-  the first, each started with the chip at 79-101 °C.
-- The generated text of every CLI run is identical between ds4 and this
-  child, with and without `--mtp`.
+  the first, each started with the chip at 60-100 °C.
+- The text of every run is identical: between ds4 and this child, with and
+  without `--mtp`, with one drive and with two.
 
 The bench CSVs, the summary and the starting temperatures are in
-`speed-bench/readme-20261224`; `first-token-pause` holds the two runs that
+`speed-bench/readme-20261228`, those of the December 24 column of Flash in
+`speed-bench/readme-20261224`, whose `first-token-pause` holds the two runs that
 timed the doublings. `docs/PERFORMANCE.md` gives the bench commands.
 
 ## Speed without changing the output

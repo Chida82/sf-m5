@@ -103,9 +103,10 @@ different file is not used, and the log says so; one damaged byte elsewhere woul
 be seen, which is why `cmp` is there. If the drive goes away while the model runs,
 its pieces are read from the model.
 
-What it gives: in a warm chat, turns of 250 to 550 tokens are 14 to 26% faster than with
-one drive, and the first message after a start 29%. The answers gain 2 to 7%, and turns of
-1,000 tokens or more nothing: there the GPU sets the pace.
+What it gives (tables in the README): in a warm chat, turns of 250 to 550 tokens are 12 to
+26% faster than with one drive, and the first message after a start 27 to 37%. The answers
+gain 2 to 7% in a chat, 10 to 13% to a first short question, and turns of 1,000 tokens or
+more nothing: there the GPU sets the pace. The `m5-flash` service reads from one drive.
 
 The drive must be fast: every layer waits for the last piece. The log gives its speed
 at start. Tried only with a PCIe 5 SSD in a Thunderbolt 5 case, about 6.4 GB/s next to

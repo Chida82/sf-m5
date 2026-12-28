@@ -1,0 +1,70 @@
+19:52:56 sweep nano ds4 1 36.6 °C
+19:53:25 sweep nano sf 1 91.0 °C
+19:53:51 sweep nano sf 2 95.8 °C
+19:54:14 sweep nano ds4 2 92.2 °C
+19:54:52 cli nano ctx2k ds4 1 60.3 °C
+19:54:58 cli nano ctx8k ds4 1 74.3 °C
+19:55:08 cli nano ctx8k_mtp ds4 1 86.0 °C
+19:55:18 cli nano ctx32k ds4 1 97.6 °C
+19:55:45 cli nano code ds4 1 85.4 °C
+19:55:50 cli nano code_mtp ds4 1 80.1 °C
+19:55:54 cli nano prose ds4 1 80.1 °C
+19:55:59 cli nano prose_mtp ds4 1 80.8 °C
+19:56:03 cli nano ctx2k sf 1 86.6 °C
+19:56:12 cli nano ctx8k sf 1 90.7 °C
+19:56:21 cli nano ctx8k_mtp sf 1 99.9 °C
+19:56:30 cli nano ctx32k sf 1 97.7 °C
+19:56:55 cli nano code sf 1 88.4 °C
+19:56:59 cli nano code_mtp sf 1 84.7 °C
+19:57:03 cli nano prose sf 1 83.3 °C
+19:57:07 cli nano prose_mtp sf 1 81.8 °C
+19:57:10 cli nano ctx2k sf 2 81.6 °C
+19:57:16 cli nano ctx8k sf 2 83.7 °C
+19:57:25 cli nano ctx8k_mtp sf 2 91.1 °C
+19:57:33 cli nano ctx32k sf 2 95.3 °C
+19:57:57 cli nano code sf 2 93.6 °C
+19:58:01 cli nano code_mtp sf 2 88.7 °C
+19:58:05 cli nano prose sf 2 86.0 °C
+19:58:10 cli nano prose_mtp sf 2 84.9 °C
+19:58:13 cli nano ctx2k ds4 2 84.5 °C
+19:58:23 cli nano ctx8k ds4 2 76.2 °C
+19:58:33 cli nano ctx8k_mtp ds4 2 88.8 °C
+19:58:43 cli nano ctx32k ds4 2 98.9 °C
+19:59:09 cli nano code ds4 2 88.0 °C
+19:59:14 cli nano code_mtp ds4 2 83.1 °C
+19:59:19 cli nano prose ds4 2 81.7 °C
+19:59:23 cli nano prose_mtp ds4 2 79.1 °C
+19:59:28 cli nano ctx60k ds4 1 78.7 °C
+20:00:19 cli nano ctx60k sf 1 86.0 °C
+20:01:08 cli nano ctx120k sf 1 86.5 °C
+20:02:40 cli nano ctx120k ds4 1 91.2 °C
+20:04:26 cli nano ctx120k_mtp ds4 1 86.2 °C
+20:06:08 cli nano ctx120k_mtp sf 1 92.4 °C
+20:07:42 sweep flash one 1 89.4 °C
+20:09:15 sweep flash two 1 92.5 °C
+20:10:46 sweep flash two 2 94.3 °C
+20:12:16 sweep flash one 2 90.0 °C
+20:13:50 cli flash ctx2k one 1 94.4 °C
+20:14:14 cli flash ctx8k one 1 85.5 °C
+20:14:49 cli flash code one 1 89.6 °C
+20:15:09 cli flash code_mtp one 1 82.8 °C
+20:15:26 cli flash prose one 1 85.2 °C
+20:15:46 cli flash prose_mtp one 1 89.5 °C
+20:16:03 cli flash ctx2k two 1 85.1 °C
+20:16:24 cli flash ctx8k two 1 89.2 °C
+20:17:01 cli flash code two 1 79.7 °C
+20:17:18 cli flash code_mtp two 1 76.3 °C
+20:17:34 cli flash prose two 1 78.8 °C
+20:17:52 cli flash prose_mtp two 1 85.8 °C
+20:18:07 cli flash ctx2k two 2 82.3 °C
+20:18:28 cli flash ctx8k two 2 84.8 °C
+20:19:06 cli flash code two 2 78.0 °C
+20:19:23 cli flash code_mtp two 2 77.7 °C
+20:19:38 cli flash prose two 2 80.9 °C
+20:19:56 cli flash prose_mtp two 2 76.8 °C
+20:20:10 cli flash ctx2k one 2 83.4 °C
+20:20:35 cli flash ctx8k one 2 80.9 °C
+20:21:14 cli flash code one 2 83.7 °C
+20:21:35 cli flash code_mtp one 2 79.7 °C
+20:21:52 cli flash prose one 2 86.0 °C
+20:22:12 cli flash prose_mtp one 2 79.3 °C
