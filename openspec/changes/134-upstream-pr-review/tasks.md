@@ -8,7 +8,7 @@
 ## 2. Changes that alter answers
 
 - [x] 2.1 #1472, narrower: nine questions with reasoning off, before and after, Nano and Flash
-      *Before, the model reasoned in 9 of 9, on both. After, in none. Nano 1,432 tokens in 13.9 s against 475 in 4.8; Flash 1,197 in 57.9 s against 441 in 29.1. Right answers 7 before and 8 after, on both.*
+      *Before, the model reasoned in 9 of 9, on both. After, in none. Nano 1,432 tokens in 13.9 s against 475 in 4.8; Flash 1,197 in 57.9 s against 441 in 29.1. Right answers 7 before and 8 after, on both: two empty answers gone, one letter count now wrong.*
 - [x] 2.2 #1452: images with known text, before and after
       *Six images with large text: all perfect on both sides. Fourteen with small text on Nano, 8 lines each: 57 of 112 lines exact before, 81 after. Five of them on Flash: 27 of 40 before, 32 after. Same times. Two images got one line worse.*
 - [x] 2.3 #1431: ask for the literal markers, buffered and streamed; port only if the defect shows
@@ -25,4 +25,7 @@
 
 ## 4. The owner's decision
 
-- [ ] 4.1 Land #1472 (server only) and #1452, on `feat/134-answers`; `make test` and `make test-mistral5` pass there
+- [x] 4.1 #1472: not taken
+- [x] 4.2 Land #1452
+      *`make test` and `make test-mistral5` passed with #1472 beside it. Alone: the build and the tests that need no GPU.*
+- [ ] 4.3 Before `sfctl update m5`: `make test-mistral5` without #1472, and the whole parity check on Nano

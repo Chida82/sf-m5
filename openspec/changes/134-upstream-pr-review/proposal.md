@@ -19,20 +19,20 @@ read them again.
 | #1500 | `sf-m5-eval` spelled `</think>` as text, which used up the tokens kept for the answer | The new Mini case failed before (`...</th`) and passes now |
 | #1469, first commit | Finding the largest logit | Sampler alone, 262,144 logits: 0.98 to 0.23 ms, same tokens. Its short list was already here |
 
-**They change answers: measured, then decided by the owner.**
+**Taken by the owner's decision: it changes answers about images.**
 
-- **#1472, reasoning off.** Without a closed `[THINK][/THINK]` the model often
-  reasons even with `reasoning_effort: "none"`. The version tried here is
-  narrower than the PR: only the server, only prompts with reasoning off. The
-  command line keeps its prompts, which the parity check compares with ds4.
-- **#1452, image size and resampling** as `mistral-common` does them.
-- **#1431, control tokens against text that only looks like them.** 1,500
-  lines, so the first step is to see whether the defect shows here.
+- **#1452, image size and resampling** as `mistral-common` does them. Images
+  are no longer bit-identical to ds4 until it takes the PR. The parity check
+  has no images, so it does not see this.
+
+**Its own change.** #1431, control tokens against text that only looks like
+them: `136`.
 
 **Not taken.**
 
 | PR | Why |
 |---|---|
+| #1472 | Owner's decision, 2026-12-28: a client can steer this from its own message. It works (tasks 2.1), but both models then miscount the letters of a word they counted right while reasoning |
 | #1434, #1461 | Already here in another form |
 | #1471 | Already here: one write per checkpoint (`106`) |
 | #1499 | Refuses SSD streaming and the disk KV cache; the service uses both |
