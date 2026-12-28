@@ -26147,7 +26147,7 @@ typedef struct {
     ds4_gpu_tensor *ssd_guess_R;      /* [2, WR * E] in R */
     ds4_gpu_tensor *ssd_guess_logits; /* [2, NE] in router_logits */
     struct m5_ssd_early *ssd_early;   /* [M5_SSD_EARLY] */
-    ds4_gpu_tensor *ssd_split_counts; /* [2, NE] rows of each expert: in RAM, being read */
+    ds4_gpu_tensor *ssd_split_counts; /* two lists: rows of each expert in RAM, then being read */
     /* Paged pool, only with a live-expert file (118, 128) */
     int             live_fd;
     uint64_t        live_base;      /* where the file starts in the GGUF, 0 if it is a file of its own */
@@ -29512,6 +29512,21 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     int rc = 0;
     switch (w->type) {
     case DS4_TENSOR_Q8_0:
+        // Only pack full blocks. Narrow projections stay on the generic path.
+        if ((T == 2048u || ((T == 4096u || T == 6144u) && (in_dim == 5632u || out_dim == 5632u))) &&
+            ((in_dim == 3072u && (out_dim == 1536u || out_dim == 3072u || out_dim == 4096u ||
+                                  out_dim == 4608u || out_dim == 9216u || out_dim == 12288u)) ||
+             (out_dim == 3072u && (in_dim == 768u || in_dim == 1536u || in_dim == 4096u ||
+                                   in_dim == 9216u || in_dim == 12288u)) ||
+             (in_dim == 5632u && (out_dim == 1024u || out_dim == 1536u || out_dim == 2560u ||
+                                  out_dim == 5120u || out_dim == 7168u || out_dim == 7680u ||
+                                  out_dim == 8192u || out_dim == 15360u || out_dim == 22528u)) ||
+             (out_dim == 5632u && (in_dim == 1536u || in_dim == 2560u || in_dim == 7168u ||
+                                   in_dim == 8192u || in_dim == 22528u)))) {
+            rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
+                                              w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
+            break;
+        }
         /* Keep the same activation precision on ROCm for a single token and
          * a two-token MTP verification. The generic Q8 path changes it at T=2. */
         rc = ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
@@ -30548,12 +30563,30 @@ static bool m5_grouped_experts(ds4_m5_gpu_graph *g, const ds4_model *m, const ds
                     g->ssd_table, g->live_group, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp) &&
                ds4_gpu_m5_expert_mm_paged_tensor(g->ffn_h, g->moe_h, g->router_logits, counts, ids, g->ssd_up_pool,
                     g->ssd_table, g->live_group, NE, T, K, FE, LD, false, 0);
+    /* Paired products for a full block. sf-ablate(formats): upstream pairs MXFP4 down too; kernel_m5_expert_mm_reg reads prompts faster. */
+    if (l->ffn_down_exps->type == DS4_TENSOR_Q2_K && NE == 512u && K == 10u) {
+        const uint32_t up = l->ffn_up_exps->type;
+        if (up == DS4_TENSOR_MXFP4 && LD == 768u && FE == 4096u && T == 2048u && ds4_gpu_m5_nano_tuning())
+            return ds4_gpu_m5_nano_pair_tensor(g->ffn_h, g->moe_h, g->latent, g->router_logits, counts, ids,
+                        map, size, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
+        if (up == DS4_TENSOR_Q2_K && LD == 1536u && FE == 7168u &&
+            (T == 2048u || T == 4096u || T == 6144u) && ds4_gpu_m5_flash_tuning())
+            return ds4_gpu_m5_flash_pair_tensor(g->ffn_h, g->moe_h, g->latent, g->router_logits, counts, ids,
+                        g->ssd_up_pool, g->ssd_dn_pool, nw, T, up, map, size, l->ffn_up_exps->abs_offset,
+                        l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
+    }
     return ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, g->router_logits, counts,
                 ids, g->ssd_up_pool, map, size, l->ffn_up_exps->abs_offset,
                 l->ffn_up_exps->type, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp) &&
            ds4_gpu_m5_expert_mm_tensor(g->ffn_h, g->moe_h, g->router_logits, counts,
                 ids, g->ssd_dn_pool, map, size, l->ffn_down_exps->abs_offset,
                 l->ffn_down_exps->type, nw, NE, T, K, FE, LD, false, 0);
+}
+
+/* Words of a count list: the rows of each expert, then room for the job list of
+ * the paired products (kernel_m5_flash_jobs). */
+static uint32_t m5_split_counts(uint32_t T) {
+    return 2u * DS4_N_EXPERT + 1u + T * DS4_N_EXPERT_USED / 32u;
 }
 
 /* The experts already in RAM go to the GPU before the others are read. counts
@@ -30569,13 +30602,14 @@ static bool m5_ssd_ram_first(ds4_m5_gpu_graph *g, const ds4_layer_weights *l, co
     for (uint32_t e = 0; e < NE; e++) used += counts[e] != 0;
     if (used == n_miss) return true;
     memcpy(slots, g->ssd_slots_host, (size_t)T * K * sizeof(int32_t));
-    for (uint32_t e = 0; e < NE; e++) { ram[e] = (int32_t)counts[e]; ram[NE + e] = 0; }
+    int32_t *rest = ram + m5_split_counts(T);
+    for (uint32_t e = 0; e < NE; e++) { ram[e] = (int32_t)counts[e]; rest[e] = 0; }
     for (uint32_t i = 0; i < n_miss; i++) {
         const uint32_t e = misses[i].expert;
-        ram[NE + e] = ram[e];
+        rest[e] = ram[e];
         ram[e] = 0;
     }
-    ds4_gpu_tensor *v = ds4_gpu_tensor_view(g->ssd_split_counts, 0, NE * sizeof(int32_t));
+    ds4_gpu_tensor *v = ds4_gpu_tensor_view(g->ssd_split_counts, 0, m5_split_counts(T) * sizeof(int32_t));
     *split = v && ds4_gpu_qwen4_moe_build_lists_tensor(g->router_logits, g->rx, g->top_idx, T, K, NE, T) &&
         m5_grouped_experts(g, NULL, l, v, T) && ds4_gpu_flush_commands();
     ds4_gpu_tensor_free(v);
@@ -30649,6 +30683,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             victim = (int32_t)(g->ssd_free_next++);
             m5_ssd_lru_insert_head(g, victim);
         } else {
+            /* sf-ablate(ssd): upstream also ranks slots by recent demand (ssd_freq); it saved no reads here, and m5_ssd_fit frees pages in LRU order. */
             for (int32_t s = g->ssd_lru_tail; s >= 0; s = g->ssd_lru_prev[s]) {
                 if (g->ssd_slot_lru[s] < pin_mark) {
                     victim = s;
@@ -30986,7 +31021,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             g->ssd_guess_logits = m5_take_f32(g->router_logits, &l_off, 2 * NE);
             ok = ok && g->ssd_guess_R && g->ssd_guess_logits;
         }
-        g->ssd_split_counts = m5_alloc_i32(2 * NE);
+        g->ssd_split_counts = m5_alloc_i32(2 * m5_split_counts(T));
         if (g->ssd_n_pages) {
             g->ssd_table = ds4_gpu_tensor_alloc(g->ssd_n_slots * sizeof(m5_slot));
             g->ssd_slot_pages = xcalloc(g->ssd_n_slots, 1);
@@ -31426,7 +31461,12 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         } else if (is_moe) {
             bool up_done = false, split = false;
             const uint32_t up = l->ffn_up_exps->type, down = l->ffn_down_exps->type;
-            const uint32_t min_group = 64;
+            /* Short batches of Nano with Q2_K down share loads between two routes
+             * to the same expert. So do the two rows of an MTP verification. */
+            const bool short_pairs = ((all_logits && T == 2u) || (T >= 8u && T < 64u)) && !g->ssd_streaming &&
+                up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_Q2_K && LD == 768 && FE == 4096 &&
+                K == 10 && NE == 512 && ds4_gpu_m5_nano_tuning();
+            const uint32_t min_group = short_pairs ? T : 64u;
             const bool grouped = T >= min_group && g->tp_world <= 1u && NE <= 512 && E >= NE &&
                 LD % 256 == 0 && FE % 256 == 0 &&
                 (up == DS4_TENSOR_MXFP4 || up == DS4_TENSOR_IQ2_XXS ||
@@ -31474,7 +31514,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 /* The router and shared expert are done. Reuse their scratch
                  * for per-expert token lists, counts and down partials. */
                 ds4_gpu_tensor *rest = split ?
-                    ds4_gpu_tensor_view(g->ssd_split_counts, NE * sizeof(int32_t), NE * sizeof(int32_t)) : NULL;
+                    ds4_gpu_tensor_view(g->ssd_split_counts, m5_split_counts(T) * sizeof(int32_t),
+                                        m5_split_counts(T) * sizeof(int32_t)) : NULL;
                 ok = ok && (split ? rest != NULL :
                             ds4_gpu_qwen4_moe_build_lists_tensor(g->router_logits, g->rx, g->top_idx, T, K, NE, T) != 0);
                 ok = ok && m5_grouped_experts(g, m, l, split ? rest : g->rx, T);

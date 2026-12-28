@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define MXFP4_TYPE 39u
@@ -274,6 +275,126 @@ static int test_m5_grouped_experts(uint32_t type) {
     ds4_gpu_tensor_free(gc); ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(go);
     free(lists); free(w); free(x); free(out);
     if (!ok) fprintf(stderr, "MXFP4 Metal m5 grouped experts FAILED\n");
+    return ok;
+}
+
+static int m5_same(const char *name, const ds4_gpu_tensor *actual, const ds4_gpu_tensor *expected, uint64_t n) {
+    const float *a = ds4_gpu_tensor_contents((ds4_gpu_tensor *)actual);
+    const float *b = ds4_gpu_tensor_contents((ds4_gpu_tensor *)expected);
+    double worst = 0.0;
+    uint64_t bits = 0, live = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        const double err = fabs((double)a[i] - b[i]) / (1.0 + fabs((double)b[i]));
+        if (!(err <= worst)) worst = err;
+        bits += memcmp(a + i, b + i, sizeof(*a)) != 0;
+        live += b[i] != 0.0f;
+    }
+    fprintf(stderr, "MXFP4 Metal m5 %s error=%g different_bits=%llu of %llu\n",
+            name, worst, (unsigned long long)bits, (unsigned long long)n);
+    return live > n / 4 && worst < 2e-5;
+}
+
+/* Upstream's Q2_K kernels run only on the real shapes of Nano (MXFP4 up) and
+ * Flash. Compare them with the kernels any other shape gets, on random weights
+ * for 16 of the 512 experts. tokens < 64 is one short Nano batch. */
+static int test_m5_q2k_shapes(int flash, uint32_t tokens) {
+    enum { NE = 512, K = 10, LIVE = 16 };
+    const uint32_t ld = flash ? 1536 : 768, fe = flash ? 7168 : 4096, up_type = flash ? 10 : MXFP4_TYPE;
+    const uint64_t up_row = flash ? ld / 256 * 84 : ld / 32 * 17, dn_row = fe / 256 * 84;
+    const uint64_t up_bytes = fe * up_row, dn_bytes = ld * dn_row;
+    /* Nano reads the model by expert, Flash a cache by slot. */
+    const uint32_t stored = flash ? LIVE : NE, pairs = tokens * K;
+    const uint64_t page = (uint64_t)getpagesize(), down = align_up(stored * up_bytes, page);
+    const uint64_t size = align_up(down + stored * dn_bytes, page);
+    const float clamp = 16.0f;
+    uint8_t *w = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (w == MAP_FAILED) return 0;
+    uint32_t expert[LIVE], seed = 11;
+    for (uint32_t i = 0; i < LIVE; i++) {
+        expert[i] = i * 34u + (i & 1u); /* 0 .. 511 */
+        const uint32_t at = flash ? i : expert[i];
+        for (int m = 0; m < 2; m++) {
+            uint8_t *p = m ? w + down + at * dn_bytes : w + at * up_bytes;
+            const int q2 = m || flash;
+            for (uint64_t j = 0; j < (m ? dn_bytes : up_bytes); j++) {
+                seed = seed * 1664525u + 1013904223u;
+                p[j] = (uint8_t)(seed >> 24);
+                if (!q2 && j % 17u == 0) p[j] = (uint8_t)(121u + p[j] % 5u);
+                if (q2 && j % 84u >= 80u) p[j] = ((const uint8_t[]){ 0x00, 0x2c, 0x00, 0x30 })[j % 84u - 80u];
+            }
+        }
+    }
+    ds4_gpu_tensor *t[11] = {0};
+    const uint64_t bytes[11] = {
+        tokens * ld * 4ull, pairs * 4ull, pairs * 4ull, pairs * 4ull, (uint64_t)NE * tokens * 4,
+        (2ull * NE + 1 + pairs) * 4, (uint64_t)pairs * fe * 4, (uint64_t)pairs * ld * 4,
+        (uint64_t)pairs * fe * 4, (uint64_t)pairs * ld * 4, tokens * ld * 8ull };
+    int ok = ds4_gpu_set_model_map(w, size);
+    for (int i = 0; i < 11; i++) ok = (t[i] = ds4_gpu_tensor_alloc(bytes[i])) && ok;
+    ds4_gpu_tensor *x = t[0], *ids = t[1], *slots = t[2], *weights = t[3], *lists = t[4], *counts = t[5];
+    ds4_gpu_tensor *mid = t[6], *out = t[7], *ref_mid = t[8], *ref_out = t[9], *sums = t[10];
+    ds4_gpu_tensor *pool[2] = {0}, *sum[2] = {0};
+    if (ok && flash) {
+        pool[0] = ds4_gpu_tensor_alloc(stored * up_bytes);
+        pool[1] = ds4_gpu_tensor_alloc(stored * dn_bytes);
+        ok = pool[0] && pool[1] && ds4_gpu_tensor_write(pool[0], 0, w, stored * up_bytes) &&
+             ds4_gpu_tensor_write(pool[1], 0, w + down, stored * dn_bytes);
+    }
+    if (ok) {
+        float *xv = ds4_gpu_tensor_contents(x), *wv = ds4_gpu_tensor_contents(weights);
+        int32_t *iv = ds4_gpu_tensor_contents(ids), *sv = ds4_gpu_tensor_contents(slots);
+        for (uint32_t i = 0; i < tokens * ld; i++) xv[i] = (float)((int)((i * 2654435761u) % 101u) - 50) / 80.0f;
+        for (uint32_t p = 0; p < pairs; p++) {
+            /* Eight experts take every token. The others get uneven tails. */
+            const uint32_t tok = p / K, k = p % K;
+            const uint32_t i = k < 8 ? k :
+                k == 8 ? 8u + (tok % 37u == 0 ? 3u : tok % 5u == 0 ? 2u : tok % 2u) :
+                         12u + (tok % 41u == 0 ? 3u : tok % 7u == 0 ? 2u : tok % 3u == 0);
+            sv[p] = (int32_t)i;
+            iv[p] = (int32_t)expert[i];
+            wv[p] = 0.01f * (float)(k + 1);
+        }
+        ok = ds4_gpu_qwen4_moe_build_lists_tensor(lists, counts, ids, tokens, K, NE, tokens);
+    }
+    if (ok && tokens >= 64) {
+        ok = (flash ? ds4_gpu_m5_flash_pair_tensor(out, mid, x, lists, counts, slots, pool[0], pool[1], stored,
+                          tokens, 10, w, size, 0, down, clamp)
+                    : ds4_gpu_m5_nano_pair_tensor(out, mid, x, lists, counts, ids, w, size, 0, down, clamp)) &&
+             ds4_gpu_m5_expert_mm_tensor(ref_mid, x, lists, counts, flash ? slots : ids, pool[0], w, size, 0, up_type,
+                          stored, NE, tokens, K, ld, fe, true, clamp) &&
+             ds4_gpu_m5_expert_mm_tensor(ref_out, ref_mid, lists, counts, flash ? slots : ids, pool[1], w, size, down,
+                          10, stored, NE, tokens, K, fe, ld, false, 0) &&
+             ds4_gpu_synchronize() && m5_same(flash ? "Flash Q2_K pair" : "Nano Q2_K pair", out, ref_out, (uint64_t)pairs * ld);
+    } else if (ok && !flash) {
+        sum[0] = ds4_gpu_tensor_view(sums, 0, tokens * ld * 4ull);
+        sum[1] = ds4_gpu_tensor_view(sums, tokens * ld * 4ull, tokens * ld * 4ull);
+        ok = sum[0] && sum[1] &&
+             ds4_gpu_m5_expert_mm_tensor(mid, x, lists, counts, ids, NULL, w, size, 0, up_type, NE, NE, tokens, K,
+                          ld, fe, true, clamp) &&
+             ds4_gpu_m5_expert_mm_tensor(out, mid, lists, counts, ids, NULL, w, size, down, 10, NE, NE, tokens, K,
+                          fe, ld, false, 0) &&
+             ds4_gpu_qwen4_moe_reduce_tensor(sum[0], out, weights, NULL, NULL, NULL, NULL, tokens, K, K, ld, 0) &&
+             ds4_gpu_m5_moe_experts_up_sqrelu_tensor(ref_mid, x, ids, w, size, 0, up_type, tokens, NE, K, ld, fe, clamp) &&
+             ds4_gpu_m5_moe_experts_down_accum_tensor(sum[1], ref_mid, ids, weights, w, size, down, 10, tokens, NE, K, fe, ld) &&
+             ds4_gpu_synchronize() && m5_same("Nano short up", mid, ref_mid, (uint64_t)pairs * fe) &&
+             m5_same("Nano short down", sum[0], sum[1], tokens * ld);
+    } else if (ok) {
+        /* One token has its own kernels. Two tokens take the shared ones. */
+        sum[0] = ds4_gpu_tensor_view(sums, 0, tokens * ld * 4ull);
+        sum[1] = ds4_gpu_tensor_view(sums, tokens * ld * 4ull, tokens * ld * 4ull);
+        ok = sum[0] && sum[1];
+        for (uint32_t n = 1; ok && n <= 2; n++) {
+            ds4_gpu_tensor *h = n == 1 ? mid : ref_mid;
+            ok = ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(h, x, slots, pool[0], 10, n, stored, K, 1, ld, fe, clamp) &&
+                 ds4_gpu_m5_moe_experts_down_accum_buf_tensor(sum[n - 1], h, slots, weights, pool[1], 10, n, stored, K, 1, fe, ld);
+        }
+        ok = ok && ds4_gpu_synchronize() && m5_same("Flash Q2_K token up", mid, ref_mid, (uint64_t)K * fe) &&
+             m5_same("Flash Q2_K token down", sum[0], sum[1], ld);
+    }
+    for (int i = 0; i < 2; i++) { ds4_gpu_tensor_free(pool[i]); ds4_gpu_tensor_free(sum[i]); }
+    for (int i = 0; i < 11; i++) ds4_gpu_tensor_free(t[i]);
+    /* Metal still holds w: leave it to the end of the process. */
+    if (!ok) fprintf(stderr, "MXFP4 Metal m5 Q2_K shapes FAILED flash=%d tokens=%u\n", flash, tokens);
     return ok;
 }
 
@@ -946,6 +1067,9 @@ int main(void) {
     ds4_gpu_tensor_free(x_tensor);
     if (!test_m5_grouped_experts(MXFP4_TYPE) || !test_m5_grouped_experts(10u)) ok = 0;
     if (!test_m5_decode_experts()) ok = 0;
+    for (uint32_t flash = 0; flash < 2; flash++)
+        if (!test_m5_q2k_shapes(flash, 2048) || !test_m5_q2k_shapes(flash, 2)) ok = 0;
+    if (!test_m5_q2k_shapes(0, 8) || !test_m5_q2k_shapes(0, 33)) ok = 0;
     ds4_gpu_cleanup();
     free(out_fast);
     free(experts_fast);

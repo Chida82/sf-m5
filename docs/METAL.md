@@ -22,6 +22,12 @@ The same build supports M3 and M5 Macs. Hardware-specific fast paths are
 selected automatically; no environment variable is needed to enable them.
 Leave other GPU and memory-heavy applications idle when comparing performance.
 
+Mistral 5 selects its tuned kernels by GPU capability, batch size and
+quantization. For an A/B test, set `DS4_METAL_DISABLE_MISTRAL5_TUNING=1` before
+starting the process: it turns off the ones taken from upstream (Q2_K experts,
+Q8 blocks, wide index scoring). Keep the model, prompt and prefill chunk size
+the same in both runs.
+
 ## Models larger than RAM
 
 For a model larger than RAM, start with automatic cache sizing:
