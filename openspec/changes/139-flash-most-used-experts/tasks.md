@@ -1,0 +1,5 @@
+- [x] 1.1 Record the experts used in five chats, replay the rules, choose the window
+- [x] 1.2 Counts and order of replacement in the engine, in place of `m5_ssd_retain_hot`
+- [x] 1.3 Test without a model: how a use fades, what an answer weighs, who leaves first, slots in use never move
+- [x] 1.4 Same text and speed on the five chats, before and after
+- [x] 1.5 Numbers of Flash in the README and `docs/SSD_STREAMING.md`

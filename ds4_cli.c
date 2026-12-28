@@ -2135,6 +2135,8 @@ static cli_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--ssd-streaming-keep-locked")) {
             const int v = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
             c.engine.ssd_streaming_keep_locked_sec = v ? v : -1;
+        } else if (!strcmp(arg, "--ssd-streaming-copy")) {
+            c.engine.ssd_streaming_copy = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--simulate-used-memory")) {
             if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                    &c.engine.simulate_used_memory_bytes)) {

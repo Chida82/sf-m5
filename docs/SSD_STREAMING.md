@@ -45,6 +45,10 @@ by every token, and paging them back in delays generation after a prompt.
 An oversized expert cache can displace those weights and slow decoding.
 More cache helps only while the rest of the working set still fits.
 
+When the cache is full, a new expert takes the place of the one used least
+lately: every use counts, and counts half after 4,000 tokens of prompt or about 60
+of answer. Follow-up turns of a chat therefore find the experts it keeps using.
+
 ## Flash without its dead expert weights
 
 In Flash, one expert in four has at least a quarter of the columns of its `down`
@@ -78,6 +82,38 @@ original. The first file is enough on its own: with `flash-best`,
 the disk. It belongs to the weights it was made from, another GGUF ignores it, and
 deleting it is always safe. `DS4_M5_LIVE=0` ignores it for one run, and below
 2,048 experts of cache it is not used.
+
+## A second drive
+
+With a copy of the GGUF on a second fast SSD, Flash reads its experts from both at
+once:
+
+```sh
+cp -L gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf /Volumes/<drive>/flash-live.gguf
+cmp gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf /Volumes/<drive>/flash-live.gguf
+./sf-m5-server -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4-live.gguf \
+    --ssd-streaming --ssd-streaming-copy /Volumes/<drive>/flash-live.gguf
+```
+
+Each expert is read in pieces of 1 MiB, and each drive takes the next piece as soon
+as it is free, so there is no share to set. The output is the same bit for bit.
+
+At start the size and 64 blocks of 1 MiB are compared with the model. A missing or
+different file is not used, and the log says so; one damaged byte elsewhere would not
+be seen, which is why `cmp` is there. If the drive goes away while the model runs,
+its pieces are read from the model.
+
+What it gives: in a warm chat, turns of 250 to 550 tokens are 14 to 26% faster than with
+one drive, and the first message after a start 29%. The answers gain 2 to 7%, and turns of
+1,000 tokens or more nothing: there the GPU sets the pace.
+
+The drive must be fast: every layer waits for the last piece. The log gives its speed
+at start. Tried only with a PCIe 5 SSD in a Thunderbolt 5 case, about 6.4 GB/s next to
+the 13.8 of the internal one.
+
+macOS can ask for a permission before a background service opens an external drive. The
+model does not wait for the answer: after 5 seconds it starts from one drive, and uses
+the second one from the next start.
 
 ## Pauses between answers
 

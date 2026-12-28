@@ -445,6 +445,114 @@ static void test_m5_read_ahead(void) {
     puts("m5 decode read-ahead: ok");
 }
 
+/* Experts read by several threads, in pieces, from one drive or two. Expert e of layer
+ * il is filled with il * NE + e in the model, with 128 more in the copy, so that a byte
+ * tells where it came from. */
+static void test_m5_reads(void) {
+    enum { NE = 16, LAYERS = 2, SLOTS = 24, UP = 5000, DOWN = 3000, EXPERT = UP + DOWN };
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    assert(DS4_N_EXPERT == NE && ds4_gpu_init());
+    FILE *f = tmpfile(), *copy = tmpfile();
+    uint8_t line[NE * UP];
+    ds4_tensor up[LAYERS], down[LAYERS];
+    ds4_layer_weights l[LAYERS];
+    for (int il = 0; il < LAYERS; il++) {
+        up[il] = (ds4_tensor){.abs_offset = il * NE * EXPERT};
+        down[il] = (ds4_tensor){.abs_offset = il * NE * EXPERT + NE * UP};
+        l[il] = (ds4_layer_weights){.ffn_up_exps = &up[il], .ffn_down_exps = &down[il]};
+        for (int part = 0; part < 2; part++) {
+            const int bytes = part ? DOWN : UP;
+            for (int i = 0; i < NE * bytes; i++) line[i] = il * NE + i / bytes;
+            assert(fwrite(line, bytes, NE, f) == NE);
+            for (int i = 0; i < NE * bytes; i++) line[i] |= 128;
+            /* The copy ends inside layer 1, like a drive that goes away. */
+            if (!il) assert(fwrite(line, bytes, NE, copy) == NE);
+        }
+    }
+    assert(fflush(f) == 0 && fflush(copy) == 0);
+    ds4_m5_gpu_graph g = {.ssd_streaming = true, .ssd_direct_fd = -1, .ssd_fd = fileno(f), .ssd_copy_fd = fileno(copy),
+        .ssd_n_slots = SLOTS, .ssd_free_next = SLOTS, .ssd_up_exp_bytes = UP, .ssd_dn_exp_bytes = DOWN};
+    g.ssd_up_pool = ds4_gpu_tensor_alloc(SLOTS * UP);
+    g.ssd_dn_pool = ds4_gpu_tensor_alloc(SLOTS * DOWN);
+    g.ssd_slot_key = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_slot_lru = xcalloc(SLOTS, sizeof(uint64_t));
+    g.ssd_lru_prev = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_lru_next = xmalloc(SLOTS * sizeof(int32_t));
+    g.ssd_layer_slot = xmalloc(LAYERS * NE * sizeof(int32_t));
+    g.ssd_top_idx_host = xmalloc(NE * sizeof(int32_t));
+    uint8_t *u = ds4_gpu_tensor_contents(g.ssd_up_pool), *d = ds4_gpu_tensor_contents(g.ssd_dn_pool);
+
+    /* Only the copy's thread: layer 0 comes from the copy, layer 1 from the model. */
+    m5_ssd_read r[SLOTS];
+    g.ssd_io = m5_io_open(0, 1);
+    g.ssd_io->piece = 999;
+    for (int s = 0; s < SLOTS; s++) m5_ssd_read_start(&g, &r[s], &l[s / NE], s / NE, s % NE, s, false);
+    for (int s = 0; s < SLOTS; s++) {
+        assert(m5_ssd_read_end(&r[s], false) && m5_ssd_read_end(&r[s], true));
+        const uint8_t want = s < NE ? s | 128 : s;
+        for (int i = 0; i < UP; i++) assert(u[s * UP + i] == want);
+        for (int i = 0; i < DOWN; i++) assert(d[s * DOWN + i] == want);
+    }
+    /* A read that fails on both drives says so, and stops neither thread nor queue. */
+    down[1].abs_offset = 1 << 30;
+    m5_ssd_read_start(&g, &r[0], &l[1], 1, 0, 0, false);
+    m5_ssd_read_end(&r[0], false);
+    assert(!m5_ssd_read_end(&r[0], true));
+    down[1].abs_offset = NE * EXPERT + NE * UP;
+    m5_io_close(g.ssd_io);
+
+    /* Guesses for layer 1 while layer 0 is in use. Whatever the threads had begun when
+     * the router answers, an expert in the cache is whole, one that was asked for is
+     * there or plainly missing, and a slot nobody wrote to keeps its expert. */
+    g.ssd_io = m5_io_open(3, 0);
+    g.ssd_io->piece = 512;
+    m5_ssd_ahead *a = xcalloc(1, sizeof(*a) + 2 * NE * sizeof(int32_t));
+    int useful = 0, dropped = 0;
+    for (int round = 0; round < 400; round++) {
+        g.ssd_lru_head = g.ssd_lru_tail = -1;
+        g.ssd_clock = 7;
+        for (int i = 0; i < LAYERS * NE; i++) g.ssd_layer_slot[i] = -1;
+        for (int s = 0; s < SLOTS; s++) { /* all of layer 0, half of it in use, and half of layer 1 */
+            g.ssd_slot_key[s] = (s / NE) << 16 | s % NE;
+            g.ssd_layer_slot[s] = s;
+            g.ssd_slot_lru[s] = s % 2 ? 7 : 1;
+            memset(u + s * UP, s, UP);
+            memset(d + s * DOWN, s, DOWN);
+            m5_ssd_lru_insert_head(&g, s);
+        }
+        for (int i = 0; i < 2 * NE; i++) a->ids[i] = (i * 5 + round) % NE;
+        m5_ssd_ahead_start(&g, a, &l[1], 1, 2 * NE);
+        assert(a->count == NE / 2); /* the other half is in the cache */
+        if (round % 3 == 0) m5_ssd_read_end(&a->reads[round / 3 % (NE / 2)], round % 2);
+        else for (int i = 0; i < round * 40; i++) __asm__ volatile("");
+        uint32_t wanted = 0;
+        for (int i = 0; i < NE; i++) wanted |= 1u << (g.ssd_top_idx_host[i] = (i * i + round) % NE);
+        m5_ssd_ahead_finish(&g, a, NE);
+        int mapped = 0;
+        for (int s = 0; s < SLOTS; s++) {
+            const int32_t key = g.ssd_slot_key[s];
+            if (key < 0) { dropped++; continue; }
+            const int e = (key >> 16) * NE + (key & 0xffff);
+            assert(g.ssd_layer_slot[e] == s && !(s < NE && s % 2 && e != s));
+            for (int i = 0; i < UP; i++) assert(u[s * UP + i] == e);
+            for (int i = 0; i < DOWN; i++) assert(d[s * DOWN + i] == e);
+            if (e >= SLOTS) { assert(wanted >> (e - NE) & 1); useful++; }
+            mapped++;
+        }
+        for (int i = 0; i < LAYERS * NE; i++) mapped -= g.ssd_layer_slot[i] >= 0;
+        assert(mapped == 0);
+    }
+    assert(useful && dropped);
+    free(a);
+    fclose(f);
+    fclose(copy);
+    m5_graph_free(&g);
+    ds4_gpu_cleanup();
+    g_ds4_shape = saved;
+    puts("m5 expert reads: ok");
+}
+
 /* A cache that keeps only the live weights, in pages, against a plain cache with
  * every expert in RAM: same bits for one row, two rows and a prompt, while the
  * experts take each other's pages, and after a read that fails. The live weights
@@ -516,6 +624,8 @@ static void test_m5_paged_cache(bool single_file) {
         p->ssd_fd = fileno(live);
     }
     p->live_fd = single_file ? fileno(live) : dup(fileno(live));
+    p->ssd_io = m5_io_open(2, 2);
+    p->ssd_io->piece = 7000;
     p->live_index = xmalloc(NE * sizeof(int32_t));
     p->live_entry = xcalloc(NE / 4, sizeof(*p->live_entry));
     p->live_group = ds4_gpu_tensor_alloc(NE / 4 * (FE / 8) * sizeof(uint32_t));
@@ -546,6 +656,14 @@ static void test_m5_paged_cache(bool single_file) {
     free(packed);
     m5_live_places(p->live_index, 1, NE, single_file);
     assert(fflush(live) == 0);
+    /* A second drive with the GGUF alone, gone after its first two thirds. */
+    FILE *copy = tmpfile();
+    struct stat st;
+    assert(copy && fstat(p->ssd_fd, &st) == 0);
+    uint8_t *gguf = xmalloc(st.st_size);
+    assert(pread(p->ssd_fd, gguf, st.st_size, 0) == st.st_size && fwrite(gguf, st.st_size / 3 * 2, 1, copy) == 1 && fflush(copy) == 0);
+    free(gguf);
+    p->ssd_copy_fd = fileno(copy);
 
     for (int i = 0; i < T * LD; i++) {
         const float v = (float)(rand() % 2001 - 1000) / 500;
@@ -607,6 +725,7 @@ static void test_m5_paged_cache(bool single_file) {
     free(disk);
     fclose(f);
     fclose(live);
+    fclose(copy);
     for (int j = 0; j < 2; j++) {
         g[j].ssd_top_idx_host = NULL; /* the tensor's own memory */
         m5_graph_free(&g[j]);
@@ -760,6 +879,7 @@ static void test_m5_ram_first(void) {
     g.ssd_slots_host = xmalloc(T * K * sizeof(int32_t));
     g.ssd_early = xcalloc(M5_SSD_EARLY, sizeof(*g.ssd_early));
     for (uint32_t i = 0; i < M5_SSD_EARLY; i++) g.ssd_early[i].slot = -1;
+    g.ssd_io = m5_io_open(3, 0);
     for (int i = 0; i < SLOTS; i++) g.ssd_slot_key[i] = -1;
     for (int i = 0; i < NE; i++) g.ssd_layer_slot[i] = -1;
     for (int i = 0; i < T * K; i++) g.ssd_top_idx_host[i] = (i / K * 3 + i % K * (1 + i / K % 5)) % NE;
@@ -876,6 +996,7 @@ int main(void) {
     test_m5_keep_most_used();
     test_m5_read_ahead();
     test_m5_ram_first();
+    test_m5_reads();
     test_m5_paged_cache(false);
     test_m5_paged_cache(true);
     test_m5_q8_projections();

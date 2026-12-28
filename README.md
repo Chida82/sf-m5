@@ -39,7 +39,7 @@ and tested on is an Apple M5 Max.
 
 Most of the work has gone into Nano: its decode, its built-in MTP draft, its
 prefill and its speed at long context. Flash shares every kernel with Nano, so
-it inherits whatever helps a shared kernel, and its SSD streaming path has two
+it inherits whatever helps a shared kernel, and its SSD streaming path has
 changes of its own. None of it changed what the model writes: every speed-up keeps the output bit for bit identical
 (see "Speed without changing the output" below).
 
@@ -158,6 +158,25 @@ Where it comes from (numbers in brackets are changes in
   | 256 tokens, code | 15.2 | 16.6 | +9% |
   | 256 tokens, English prose | 15.9 | 16.9 | +6% |
   | 256 tokens, Italian prose | 16.6 | 18.4 | +11% |
+- **Which experts stay in RAM** (`139`, after the table's commit). When the RAM is
+  full, the expert to forget is the one used least in a window that fades, over all
+  the messages and answers of a chat. Before, it was the one not used for the longest
+  time, however much the chat had needed it.
+- **Reads without the file cache, and from a second drive** (`138`, after the table's
+  commit). macOS kept a second copy of what the engine read, in RAM it then had to
+  free. And with a copy of the GGUF on an external SSD (`--ssd-streaming-copy`,
+  `docs/SSD_STREAMING.md`) both drives read, from a single queue: 13.8 GB/s with one,
+  20.2 with two. `138` and `139` together, on the server with 70 GB of experts and
+  `--mtp`, greedy, the same text in every run:
+
+  | | before t/s | one drive | | two drives | |
+  |---|---:|---:|---:|---:|---:|
+  | messages of 255 to 277 tokens in a warm chat | 77 | 139 | +81% | 174 | +126% |
+  | messages of 539 to 557 tokens | 121 | 195 | +61% | 227 | +88% |
+  | messages of 1,063 to 2,077 tokens | 239 | 283 | +18% | 279 | +17% |
+  | first message, 2,077 tokens, RAM empty | 181 | 191 | +6% | 247 | +36% |
+  | answers in that chat | 20.0 | 28.4 | +42% | 29.1 | +46% |
+  | answers to short questions, each on a new subject | 18.9 | 20.3 | +7% | 21.5 | +14% |
 
 ### Memory for the context
 

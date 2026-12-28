@@ -142,8 +142,9 @@ allocation fails. The context and the expert cache stay the same. An
 explicit batch size disables this retry.
 
 Big batches are particularly useful with the SSD. Once we read an expert
-we can use it for all the tokens in the batch that need it. We also try
-to keep the busiest experts of each layer in memory for the next batch.
+we can use it for all the tokens in the batch that need it. We also keep
+in memory the experts used most lately, for the next batch and the next
+messages of a chat.
 On a Mac we read directly into the GPU buffers.
 
 Here is what changed on Nano with MXFP4 experts in memory. We used the
@@ -348,10 +349,11 @@ copy of the residual that already has the mixer and the shared expert, and up
 to eight likely misses are read while the GPU runs the routed experts. About
 three in four turn out to be needed.
 
-We start computing the experts we already have and read both matrices
-of each missing expert in parallel. Once all the up matrices arrive we
-can run the remaining up projections while the SSD is still reading the
-down matrices. We add the results in the original router order.
+We start computing the experts we already have while the missing ones are
+read, in pieces of 1 MiB from a single queue. Once all the up matrices
+arrive we can run the remaining up projections while the SSD is still
+reading the last down matrix. The same queue can feed a second drive
+([A second drive](SSD_STREAMING.md#a-second-drive)). We add the results in the original router order.
 Launching each expert separately as soon as it arrived gave us about
 the same speed as these two groups.
 

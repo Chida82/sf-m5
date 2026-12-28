@@ -1193,6 +1193,7 @@ typedef struct {
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
     int ssd_streaming_keep_locked_sec;
+    const char *ssd_streaming_copy;
     uint64_t simulate_used_memory_bytes;
     int soft_limit_reply_budget;
     int hard_limit_reply_budget;
@@ -1718,6 +1719,8 @@ static eval_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--ssd-streaming-keep-locked")) {
             const int v = parse_nonnegative_int_arg(need_arg(&i, argc, argv, arg), arg);
             c.ssd_streaming_keep_locked_sec = v ? v : -1;
+        } else if (!strcmp(arg, "--ssd-streaming-copy")) {
+            c.ssd_streaming_copy = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--simulate-used-memory")) {
             if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                    &c.simulate_used_memory_bytes)) {
@@ -4819,6 +4822,7 @@ int main(int argc, char **argv) {
         .ssd_streaming_cache_experts = cfg.ssd_streaming_cache_experts,
         .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
         .ssd_streaming_keep_locked_sec = cfg.ssd_streaming_keep_locked_sec,
+        .ssd_streaming_copy = cfg.ssd_streaming_copy,
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
