@@ -30379,11 +30379,8 @@ static void m5_ssd_read_start(const ds4_m5_gpu_graph *g, m5_ssd_read *r, const d
 
 /* The router has chosen. A guess it wants goes before the others; of one it does not
  * want, or that nobody has started, nothing more is read. False if nothing of it was:
- * its slot still holds what it held. */
-static bool m5_ssd_read_settle(m5_ssd_read *r, bool wanted) {
-    m5_ssd_io *io = r->g->ssd_io;
-    if (!io) return true;
-    pthread_mutex_lock(&io->lock);
+ * its slot still holds what it held. The caller holds the lock. */
+static bool m5_io_settle(m5_ssd_io *io, m5_ssd_read *r, bool wanted) {
     const bool started = r->at > 0;
     const uint64_t total = r->size[0] + r->size[1];
     if (r->at < total) {
@@ -30398,6 +30395,14 @@ static bool m5_ssd_read_settle(m5_ssd_read *r, bool wanted) {
             r->failed = true;
         }
     }
+    return started;
+}
+
+static bool m5_ssd_read_settle(m5_ssd_read *r, bool wanted) {
+    m5_ssd_io *io = r->g->ssd_io;
+    if (!io) return true;
+    pthread_mutex_lock(&io->lock);
+    const bool started = m5_io_settle(io, r, wanted);
     pthread_mutex_unlock(&io->lock);
     return started;
 }
@@ -30518,9 +30523,14 @@ static void m5_ssd_ahead_finish(ds4_m5_gpu_graph *g, m5_ssd_ahead *a, uint32_t n
         if (e < ne) wanted[e] = true;
     }
     /* A guess that nobody has started has not touched the pool, and must not
-     * cost us a cache eviction: if the router wants it, it is a plain miss. */
+     * cost us a cache eviction: if the router wants it, it is a plain miss.
+     * All under one lock: reads start in order, so the started ones are the first,
+     * and the slots never used before are taken without a gap. */
+    m5_ssd_io *io = g->ssd_io;
+    if (io) pthread_mutex_lock(&io->lock);
     for (uint32_t i = 0; i < a->count; i++)
-        started[i] = m5_ssd_read_settle(&a->reads[i], wanted[a->reads[i].expert]);
+        started[i] = !io || m5_io_settle(io, &a->reads[i], wanted[a->reads[i].expert]);
+    if (io) pthread_mutex_unlock(&io->lock);
     for (uint32_t i = 0; i < a->count; i++) {
         if (!started[i]) continue;
         g->ssd_predicted++;

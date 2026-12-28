@@ -504,16 +504,20 @@ static void test_m5_reads(void) {
 
     /* Guesses for layer 1 while layer 0 is in use. Whatever the threads had begun when
      * the router answers, an expert in the cache is whole, one that was asked for is
-     * there or plainly missing, and a slot nobody wrote to keeps its expert. */
+     * there or plainly missing, and a slot nobody wrote to keeps its expert. The slots
+     * never used so far are taken in order: a gap would hand out one of them twice. */
     g.ssd_io = m5_io_open(3, 0);
     g.ssd_io->piece = 512;
     m5_ssd_ahead *a = xcalloc(1, sizeof(*a) + 2 * NE * sizeof(int32_t));
     int useful = 0, dropped = 0;
-    for (int round = 0; round < 400; round++) {
+    for (int round = 0; round < 800; round++) {
+        const int used = round / 2 % 2 ? NE : SLOTS; /* still filling up, or full */
+        g.ssd_free_next = used;
         g.ssd_lru_head = g.ssd_lru_tail = -1;
         g.ssd_clock = 7;
         for (int i = 0; i < LAYERS * NE; i++) g.ssd_layer_slot[i] = -1;
-        for (int s = 0; s < SLOTS; s++) { /* all of layer 0, half of it in use, and half of layer 1 */
+        for (int s = used; s < SLOTS; s++) g.ssd_slot_key[s] = g.ssd_lru_prev[s] = g.ssd_lru_next[s] = -1;
+        for (int s = 0; s < used; s++) { /* all of layer 0, half of it in use, and half of layer 1 */
             g.ssd_slot_key[s] = (s / NE) << 16 | s % NE;
             g.ssd_layer_slot[s] = s;
             g.ssd_slot_lru[s] = s % 2 ? 7 : 1;
@@ -523,7 +527,7 @@ static void test_m5_reads(void) {
         }
         for (int i = 0; i < 2 * NE; i++) a->ids[i] = (i * 5 + round) % NE;
         m5_ssd_ahead_start(&g, a, &l[1], 1, 2 * NE);
-        assert(a->count == NE / 2); /* the other half is in the cache */
+        assert(a->count == (used == SLOTS ? NE / 2 : NE)); /* the others are in the cache */
         if (round % 3 == 0) m5_ssd_read_end(&a->reads[round / 3 % (NE / 2)], round % 2);
         else for (int i = 0; i < round * 40; i++) __asm__ volatile("");
         uint32_t wanted = 0;
@@ -532,7 +536,8 @@ static void test_m5_reads(void) {
         int mapped = 0;
         for (int s = 0; s < SLOTS; s++) {
             const int32_t key = g.ssd_slot_key[s];
-            if (key < 0) { dropped++; continue; }
+            if (key < 0) { dropped += s < used; continue; }
+            assert(s < (int)g.ssd_free_next);
             const int e = (key >> 16) * NE + (key & 0xffff);
             assert(g.ssd_layer_slot[e] == s && !(s < NE && s % 2 && e != s));
             for (int i = 0; i < UP; i++) assert(u[s * UP + i] == e);
@@ -542,6 +547,9 @@ static void test_m5_reads(void) {
         }
         for (int i = 0; i < LAYERS * NE; i++) mapped -= g.ssd_layer_slot[i] >= 0;
         assert(mapped == 0);
+        int listed = 0;
+        for (int s = g.ssd_lru_head; s >= 0; s = g.ssd_lru_next[s]) listed++;
+        assert(listed == (int)g.ssd_free_next);
     }
     assert(useful && dropped);
     free(a);
