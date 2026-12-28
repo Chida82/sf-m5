@@ -9,5 +9,6 @@
 - [x] 1.8 `make test`, `make test-mxfp4-metal`, `make test-mistral5`
 - [x] 1.9 Same text and speed in a chat: before, one drive, two drives
 - [x] 1.10 `docs/SSD_STREAMING.md`, `docs/MISTRAL5.md`, README, `sfctl/sf-m5.conf`
-- [ ] 1.11 The `m5-flash` service reads the copy too: macOS can refuse a background service an external drive
-      *After `sfctl update m5`, which needs the owner's yes.*
+- [x] 1.11 The `m5-flash` service reads from one drive
+      *Owner's decision, 2026-12-28: the second drive is for work on this engine, by hand.
+      So whether macOS lets a background service open an external drive was not tried.*

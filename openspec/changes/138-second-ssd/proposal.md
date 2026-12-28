@@ -169,5 +169,6 @@ made one after the other.
 
 ## Impact
 
-`ds4.c`, one option in the four programs, `sfctl/sf-m5.conf`. The output is the same
-bit for bit.
+`ds4.c` and one option in the four programs. The output is the same bit for bit. The
+`m5-flash` service stays on one drive (owner's decision, 2026-12-28): the second one is
+for work on this engine.
