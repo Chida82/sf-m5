@@ -23,7 +23,8 @@ read them again.
 
 - **#1472, reasoning off.** Without a closed `[THINK][/THINK]` the model often
   reasons even with `reasoning_effort: "none"`. The version tried here is
-  narrower than the PR: prompts with reasoning on do not change.
+  narrower than the PR: only the server, only prompts with reasoning off. The
+  command line keeps its prompts, which the parity check compares with ds4.
 - **#1452, image size and resampling** as `mistral-common` does them.
 - **#1431, control tokens against text that only looks like them.** 1,500
   lines, so the first step is to see whether the defect shows here.

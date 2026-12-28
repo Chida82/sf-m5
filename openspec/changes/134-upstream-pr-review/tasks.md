@@ -20,4 +20,9 @@
       *On the fixes of section 1. All pass; one parity case skipped, it needs NumPy.*
 - [x] 3.2 Speed at the default sampling settings, Nano and Flash, before and after 1.4
       *Flash with the options of the service, A B B A, two answers each: 22.40, 23.60, 22.35, 23.57 before; 22.93, 24.19, 22.89, 24.16 after: +2.4%. Nano about +5% in both modes, on a Mac that was warming up: runs of the same build differ by more than that. Texts identical.*
-- [ ] 3.3 From `116`: Nano on a Mac kept warm for five minutes
+- [x] 3.3 From `116`: Nano on a Mac kept warm for five minutes
+      *A little over five minutes of generation took Nano from 79.0 to 66.5 tokens/s. Then 1,500 tokens, order 0 1 1 0 0 1 1 0: 67.75, 66.09, 66.55, 65.92 without the new kernel, 67.41, 67.96, 67.39, 67.18 with it: +1.4%, no loss.*
+
+## 4. The owner's decision
+
+- [ ] 4.1 Land #1472 (server only) and #1452, on `feat/134-answers`; `make test` and `make test-mistral5` pass there

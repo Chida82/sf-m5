@@ -18,8 +18,8 @@ Every run needs the GPU and the SSD free of other work.
 
 - [x] 3.1 Nano plain and `--mtp` at 1,500 and 12,000 tokens of context, 4 runs per side in mirrored order; verify at least +0.5% plain and no loss anywhere, otherwise close the change
       *2 runs per side at 12,000 tokens instead of 4.*
-- [ ] 3.2 The same at 1,500 tokens on a hot Mac, after 5 minutes of continuous generation; verify no loss (at the lowest GPU clock the kernel benchmark gained 12 to 18% instead of 3%, so more is possible)
-      *Not run.*
+- [x] 3.2 The same at 1,500 tokens on a hot Mac, after 5 minutes of continuous generation; verify no loss (at the lowest GPU clock the kernel benchmark gained 12 to 18% instead of 3%, so more is possible)
+      *Run on 2026-12-28, see `134` 3.3: +1.4%, no loss.*
 - [ ] 3.3 Flash with `--mtp`, code and prose, 256-token answers, 4 runs per side; verify no loss
       *One prompt, 300 tokens, 4 runs per side.*
 
