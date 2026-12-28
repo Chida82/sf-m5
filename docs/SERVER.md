@@ -52,6 +52,11 @@ The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
 Use `think:false`, a disabled
 thinking object, or a non-thinking model alias for direct answers.
 
+Words in a message, a tool result or a tool description that spell a control
+token, such as `[INST]` or `[/THINK]`, reach the model as plain words. A file
+cannot end its own tool result or open a new instruction, and a client cannot
+steer the template by writing these tokens: use the request fields.
+
 ## Multiple sessions
 
 ```sh

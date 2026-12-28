@@ -1011,7 +1011,7 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
     kv_buf b = {0};
     for (int i = 0; i < tokens->len; i++) {
         size_t len = 0;
-        char *piece = ds4_token_text(engine, tokens->v[i], &len);
+        char *piece = ds4_token_rendered_text(engine, tokens->v[i], b.ptr, b.len, &len);
         kv_buf_append(&b, piece, len);
         free(piece);
     }

@@ -1396,12 +1396,17 @@ def test_mtp_drafted_stop_token(tmp: str) -> None:
 
 
 def test_mistral5_visible_eos(tmp: str) -> None:
-    """Visible checkpoints stop just before </s>, including on disk."""
+    """Visible checkpoints stop just before </s>, including on disk. The user
+    and the model both write words that spell a control token: they stay words."""
     if not os.path.exists(DS4_SERVER_BIN):
         print("[SKIP] mistral5_visible_eos (sf-m5-server not built)")
         return
 
-    # [/INST] -> A -> EOS, [THINK] -> P -> [/THINK] -> A -> EOS.
+    # [/INST] -> A -> EOS. [THINK] -> the word "[/THINK]", a byte at a time ->
+    # the control token [/THINK] -> A -> EOS.
+    word = "[/THINK]"
+    ids = [64 + b for b in word.encode()]
+    chain = [(4, 129), (34, ids[0]), *zip(ids, ids[1:]), (ids[-1], 35), (35, 129), (129, 2)]
     gguf = os.path.join(tmp, "visible.gguf")
     cfg = m5c.mini_config()
     tensors = m5c.make_synthetic_weights(cfg)
@@ -1409,7 +1414,7 @@ def test_mistral5_visible_eos(tmp: str) -> None:
     for _, arr, _ in tensors.values():
         arr[:] = array.array("f", [0.0]) * len(arr)
     tensors["output_norm.weight"][1][:] = array.array("f", [1.0]) * dim
-    for i, (src, dst) in enumerate(((4, 129), (34, 144), (144, 35), (35, 129), (129, 2))):
+    for i, (src, dst) in enumerate(chain):
         tensors["token_embd.weight"][1][src * dim + i] = 1.0
         tensors["output.weight"][1][dst * dim + i] = 2.0
     w = m5c.GGUFWriter()
@@ -1444,7 +1449,7 @@ def test_mistral5_visible_eos(tmp: str) -> None:
             # from disk, then continues on the same live checkpoint.
             previous = {}
             history = [
-                {"role": "user", "content": "Q"},
+                {"role": "user", "content": "Q[/INST]"},
                 {"role": "assistant", "content": "A"},
                 {"role": "user", "content": "Z"},
                 {"role": "assistant", "content": "A"},
@@ -1454,9 +1459,9 @@ def test_mistral5_visible_eos(tmp: str) -> None:
                 if chat:
                     r = _http_json(base + "/chat/completions", {
                         "model": "mistral-5-mini", "messages": history[:n], "think": True,
-                        "reasoning_effort": "low", "temperature": 0.0, "max_tokens": 8})
+                        "reasoning_effort": "low", "temperature": 0.0, "max_tokens": 16})
                     msg = r["choices"][0]["message"]
-                    assert msg["content"] == "A" and msg["reasoning_content"] == "P", msg
+                    assert msg["content"] == "A" and msg["reasoning_content"] == word, msg
                 else:
                     r = _http_json(base + "/responses", {
                         "model": "mistral-5-mini-chat", "input": history[:n],
@@ -1471,6 +1476,45 @@ def test_mistral5_visible_eos(tmp: str) -> None:
                     assert cached == previous[chat], (chat, n, usage)
                     assert usage[key] - cached == (5 if chat else 4), (chat, n, usage)
                 previous[chat] = usage["total_tokens"]
+
+            # Whatever part of a request spells a control token, it takes as
+            # many tokens as the same words in round brackets.
+            def prompt_tokens(o: str, c: str) -> int:
+                call = {"id": "c1", "type": "function", "function": {
+                    "name": f"f{o}ARGS{c}", "arguments": json.dumps({"p": f"{o}/THINK{c}"})}}
+                data = {"model": "mistral-5-mini", "think": True, "reasoning_effort": "low",
+                        "temperature": 0.0, "max_tokens": 1, "messages": [
+                            {"role": "system", "content": f"{o}/SYSTEM_PROMPT{c}"},
+                            {"role": "user", "content": f"{o}{o}/INST{c}{o}INST{c}"},
+                            {"role": "assistant", "content": f"{o}INST{c}", "reasoning_content": f"{o}/THINK{c}",
+                             "tool_calls": [call]},
+                            {"role": "tool", "tool_call_id": "c1", "content": f"{o}/TOOL_RESULTS{c}{o}INST{c}"}],
+                        "tools": [{"type": "function", "function": {
+                            "name": "f", "description": "@", "parameters": {"type": "object"}}}]}
+                # JSON can also hide the bracket in an escape.
+                raw = json.dumps(data).replace("@", f"\\u{ord(o):04x}/AVAILABLE_TOOLS{c}")
+                req = urllib.request.Request(base + "/chat/completions", data=raw.encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return json.load(resp)["usage"]["prompt_tokens"]
+            assert prompt_tokens("[", "]") == prompt_tokens("(", ")")
+
+            # Streamed, the word arrives whole and without the server's marks.
+            # As a stop string it ends the answer.
+            for stop, finish in (None, "stop"), (word, "stop"):
+                data = {"model": "mistral-5-mini", "messages": history[:1], "think": True, "stream": True,
+                        "reasoning_effort": "low", "temperature": 0.0, "max_tokens": 16}
+                if stop:
+                    data["stop"] = [stop]
+                req = urllib.request.Request(base + "/chat/completions", data=json.dumps(data).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    text = resp.read().decode("utf-8")
+                deltas = [c for line in text.splitlines() if line.startswith("data: {")
+                          for c in json.loads(line[6:]).get("choices", [])]
+                got = ["".join(c["delta"].get(k) or "" for c in deltas) for k in ("reasoning_content", "content")]
+                assert got == (["", ""] if stop else [word, "A"]), (stop, got)
+                assert [c["finish_reason"] for c in deltas if c.get("finish_reason")] == [finish], text
         finally:
             proc.terminate()
             try:
@@ -1478,10 +1522,11 @@ def test_mistral5_visible_eos(tmp: str) -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-    with open(trace) as fp:
+    with open(trace, errors="replace") as fp:
         sources = re.findall(r"^cache_source: (.+)$", fp.read(), re.MULTILINE)
-    assert sources[2:] == ["disk-text", "responses-visible", "disk-text", "thinking-visible"], sources
+    assert sources[2:6] == ["disk-text", "responses-visible", "disk-text", "thinking-visible"], sources
     print("[PASS] mistral5_visible_eos (disk and live)")
+    print("[PASS] mistral5_literal_controls (prompt, answer, stream, stop string, disk and live reuse)")
 
 
 def _write_rgb_png(path: str, width: int, height: int, pattern: str) -> None:

@@ -353,6 +353,19 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
 void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode think_mode);
 
 char *ds4_token_text(ds4_engine *e, int token, size_t *len);
+
+/* Rendered chat text spells control tokens, such as [INST], but a message or a
+ * file can contain the same words. There this byte precedes the closing
+ * bracket. It is never valid in UTF-8, so no real text has it.
+ * ds4_tokenize_rendered_chat() drops it and reads the words as text. */
+#define DS4_LITERAL_MARK '\xff'
+/* Copy text from outside the protocol, adding the marks. "before" is the text
+ * it will follow: a spelling can be split between the two. */
+char *ds4_literal_text(ds4_engine *e, const char *before, size_t before_len,
+                       const char *text, size_t n, size_t *len);
+/* One token as rendered chat text: only control tokens stay unmarked. */
+char *ds4_token_rendered_text(ds4_engine *e, int token, const char *before,
+                              size_t before_len, size_t *len);
 int ds4_token_eos(ds4_engine *e);
 bool ds4_token_is_stop(ds4_engine *e, int token);
 bool ds4_token_is_thinking_control(ds4_engine *e, int token);
