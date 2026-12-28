@@ -17,9 +17,13 @@ one adds up to 6.4 GB/s, and the two do not slow each other.
 - **What the GPU waits for goes first.** The experts the router asked for go before
   those guessed for the next layer. A guess that turns out right and has already
   begun goes to the front; a wrong one, or one nobody has started, is dropped.
+  All the guesses of a layer are judged under one lock. The first version did it one by
+  one: a thread could start a guess right after the one in front of it was dropped, and
+  with the cache still filling up two experts got the same slot. A random test covers it.
 - With one drive the same queue replaces three ways of reading: a thread for each
   matrix, `dispatch_apply` and the eight threads that read ahead.
-- Reads skip macOS's file cache, with one drive too.
+- If the expert cache takes more than half of the GPU's memory, reads skip macOS's file
+  cache, with one drive too.
 - At start the copy must have the size of the model and 64 equal blocks of 1 MiB,
   spread over the file. If not, the log says so and Flash runs from one drive.
 - macOS can ask the user before a background service opens an external drive, and the
@@ -53,9 +57,9 @@ change little.
 ## The file cache, and memory pages
 
 macOS keeps a copy of every file it reads in the RAM that is free. With 70 GB of
-experts there is little of it, so for each new expert it had to free some. The reads
-now skip that cache (`F_NOCACHE`). In a chat on the server, with the same binary and
-the same text:
+experts there is little of it, so for each new expert it had to free some. Reads that
+skip that cache (`F_NOCACHE`), in a chat on the server, with the same binary and the
+same text:
 
 | | Turns of 250 to 550 tokens | of 1,070 | of 2,077 | Answers |
 |---|---:|---:|---:|---:|
@@ -65,6 +69,20 @@ the same text:
 (One run each, two for the last row without the cache: they agree within 3%.)
 
 Drives alone do not show it, because there the RAM is empty.
+
+With a small expert cache it is the opposite: the file cache keeps in the free RAM what
+the expert cache drops. The same chat with 43 GB, one drive, the RAM filled with another
+file before every run (without a size the engine takes 70 to 72 GB on this Mac):
+
+| | Turns of 255 to 277 tokens | of 539 to 557 | of 1,065 | of 2,077 | Answers |
+|---|---:|---:|---:|---:|---:|
+| With the file cache, against without | +7 to +9% | +1 to +3% | +2 to +3% | -1% | 22.4 against 19.4 tokens/s, +15% |
+
+(Two pairs of runs in mirrored order: they agree within 4%.)
+
+So the reads skip it only if the expert cache takes more than half of the GPU's memory,
+here 54 of 109 GiB, between the two sizes tried. Where exactly the two are equal was not
+looked for.
 
 A read that skips the cache goes straight to its place in RAM only if it starts on a
 multiple of 4 KiB, in the file and in RAM. Every matrix and every piece does in the
@@ -145,6 +163,8 @@ made one after the other.
   compare the two files once with `cmp`.
 - Only what is in the GGUF: `flash-live` whole. With `flash-best` and the separate
   file of `118`, the packed experts come from one drive.
+- After 11 minutes without reads, one more than macOS waits before it lets a disk sleep,
+  the external drive answered in 1.4 ms: a pause does not slow the next message.
 - Not measured: battery, and an hour of continuous use.
 
 ## Impact

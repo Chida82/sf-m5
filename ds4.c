@@ -31090,16 +31090,20 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             g->ssd_n_slots = n_slots;
             g->ssd_up_exp_bytes = up_exp_bytes;
             g->ssd_dn_exp_bytes = dn_exp_bytes;
+            const bool large = (uint64_t)n_slots * pair_bytes > ds4_gpu_recommended_working_set_size() / 2;
             if (m5_live_open(g, m, w) && m5_paged_pool(g, w)) n_slots = g->ssd_n_slots;
             else if (model_find_tensor(m, M5_LIVE_TENSOR)) {
                 fprintf(stderr, "ds4: this GGUF needs an expert cache of at least %.0f GB\n",
                         ceil((double)(4 * NE * pair_bytes) / 1e9));
                 return false;
             }
-            /* The file cache would take, at every read, RAM that macOS has to free again. */
+            /* Beside a small expert cache macOS's file cache holds what this one drops. Beside
+             * a large one there is no RAM for it: every read would have to free some first.
+             * shortcut: half of the GPU's memory is between the two sizes measured, 43 and 70
+             * of 109 GiB; measure again on a Mac with less RAM. */
             const int files[] = {g->ssd_fd, g->ssd_copy_fd, g->live_fd};
             for (int i = 0; i < 3; i++)
-                if (files[i] > 0) (void)fcntl(files[i], F_NOCACHE, 1);
+                if (files[i] > 0) (void)fcntl(files[i], F_NOCACHE, large);
             /* Keep one layer's worth of room for transient misses. */
             if (n_slots > NE && n_moe > 1)
                 g->ssd_keep_per_layer = (uint32_t)((n_slots - NE) / (n_moe - 1));

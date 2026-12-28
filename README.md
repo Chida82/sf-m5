@@ -164,7 +164,8 @@ Where it comes from (numbers in brackets are changes in
   time, however much the chat had needed it.
 - **Reads without the file cache, and from a second drive** (`138`, after the table's
   commit). macOS kept a second copy of what the engine read, in RAM it then had to
-  free. And with a copy of the GGUF on an external SSD (`--ssd-streaming-copy`,
+  free: with a large expert cache the reads skip it, with a small one they still use
+  it. And with a copy of the GGUF on an external SSD (`--ssd-streaming-copy`,
   `docs/SSD_STREAMING.md`) both drives read, from a single queue: 13.8 GB/s with one,
   20.2 with two. `138` and `139` together, on the server with 70 GB of experts and
   `--mtp`, greedy, the same text in every run:
