@@ -92,6 +92,10 @@ read the installed config, so they work while the service is stopped. `info`
 prints the model ids to send, what each one selects (thinking, steering), and
 `curl` examples to copy.
 
+Where a service has ids that end in `-steering`, steering is chosen by each
+request with the id alone: the same id with the ending has it on, without the
+ending off. The service is not restarted. `info` prints a steered example.
+
 A session, with `<port>` the config's `SF_PORT`:
 
 ```sh
@@ -216,7 +220,8 @@ A child adds its own service in its own change:
    `info`, describe the service in one line, `SF_DESC` (or one
    `SF_DESC_<variant>` each), and list in `SF_IDS` the model ids a client can
    send, one `id: what it selects` per line, the default first (`@VARIANT@`
-   works here too); the test checks them against the source. A config without
+   works here too; an optional `SF_IDS_<variant>` replaces the list for that
+   variant alone); the test checks them against the source. A config without
    `SF_VARIANTS` writes the same agent as before variants existed;
 3. add `sh tests/test_sfctl.sh` to `make test`; it reads the model, server and
    port from the config.

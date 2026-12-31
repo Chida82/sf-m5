@@ -19,7 +19,7 @@ what this repo is and how to work in it. For code-quality rules read
 | Instance lock | `/tmp/sf-m5.lock` (override: `DS4_LOCK_FILE`) |
 | Vision | yes |
 | Speculative decoding | built-in MTP only (`--mtp`, `--mtp-exact-sampling`, `--mtp-timing`); the MTP layer is inside every Mistral 5 GGUF. No DSpark, no `--mtp-model` |
-| Steering | options kept (`--dir-steering-file`, `/steer`, `dir-steering/`), but the Mistral 5 Metal graph does not apply them: a random vector file at scale 8 leaves greedy output byte-identical (upstream behaviour; the hooks live in the DeepSeek V4 graph) |
+| Steering | options kept (`--dir-steering-file`, `/steer`, `dir-steering/`), but the Mistral 5 Metal graph does not apply them: a random vector file at scale 8 leaves greedy output byte-identical (upstream behaviour; the hooks live in the DeepSeek V4 graph). What steers Nano is ours: `--steering-profile NAME\|FILE` (CLI, eval), or on the server `--steering-profile-on-request` and a `-steering` model id, takes one direction out of what each block writes to the wide residual (`m5_graph_steer`, `com-steering/README.md`). Without a profile nothing is dispatched |
 | TP / RDMA / pipeline | TP (RDMA/TCP) works for Mistral 5 on Metal and splits the routed experts: two processes on one Mac over TCP match one process on the Mini (`make test-mistral5`) and on Nano, plain and `--mtp`. Not run on two Macs, nor over RDMA. **Pipeline (layer-slice) is kept but does not work for Mistral 5**: the `ds4_session_*layer*` entry points run the old `ds4_gpu_graph` code on a graph Mistral sessions never allocate (same in upstream). Kept by owner decision, to be fixed: do not ablate the graph code it reaches |
 | Upstream base | never written down: `git describe --tags --match 'sync-*' --abbrev=0` names the last sync, `git merge-base HEAD upstream/main` the base. A SHA typed into a file is a second source of truth that goes stale (SPEC.md §A) |
 
@@ -166,8 +166,8 @@ If upstream renamed or split a `ds4_*` file: stop and ask a human.
 ## Serving (sfctl)
 
 `sfctl/sf-m5.conf` defines one on-demand launchd service on port `8914` with
-three variants, `m5-nano` (default), `m5-flash` and `m5-steered` (Nano with the
-`com-steering/` profile baked into its GGUF); one runs at a time. Read
+two variants, `m5-nano` (default, with the `com-steering/` profile on request) and
+`m5-flash`; one runs at a time. Read
 `sfctl/README.md` before `install`, `update` or `uninstall`, and never install
 or stop a service without the owner's go-ahead. Flash runs with
 `--ssd-streaming`: on a 128 GB Mac it does not fit in RAM.

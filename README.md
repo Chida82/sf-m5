@@ -325,8 +325,7 @@ copies a GGUF into the repository.
 | `flash-balanced` | calibrated Q2_K | 147.41 GiB |
 | `flash-smallest` | IQ2_XXS up, Q2_K down | 133.75 GiB |
 
-Every file carries the MTP layer and the BF16 vision encoder. `nano-steered` links
-a locally built file instead of downloading one (`com-steering/README.md`).
+Every file carries the MTP layer and the BF16 vision encoder.
 
 ## Running
 
@@ -374,15 +373,27 @@ The steering options (`--dir-steering-file`, `--dir-steering-ffn`,
 StarForge child, but the Mistral 5 Metal graph does not apply them: a vector
 file is accepted and the output is unchanged. The steering hooks live in the
 DeepSeek V4 graph, which Mistral never runs; this is upstream's behaviour,
-not a cut made here. Refusal steering for Nano is instead baked into a GGUF:
-see `com-steering/README.md`.
+not a cut made here.
+
+What steers Nano is a profile. The CLI and the eval apply it to every prompt:
+
+```sh
+./sf-m5 -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --steering-profile sf-m5-nano-xylolabs -p "..."
+```
+
+The server loads it switched off, and a request turns it on with a model id that
+ends in `-steering`, such as `mistral-5-nano-steering`
+(`docs/SERVER.md`, "Steering per request"). The profile makes Nano refuse less,
+costs 3 to 4% of the generation speed, and works with MTP. How it is made:
+`com-steering/README.md`.
 
 ## Serving (sfctl)
 
-`sfctl/` runs the server as an on-demand launchd service on port 8914 with three
-variants, one at a time: `m5-nano`, `m5-flash` and `m5-steered` (Nano with the
-refusal steering of `com-steering/` baked into the weights). All use MTP. See
-`sfctl/README.md`.
+`sfctl/` runs the server as an on-demand launchd service on port 8914 with two
+variants, one at a time: `m5-nano` and `m5-flash`, both with MTP. On `m5-nano` a
+request chooses steering with its model id; `sfctl info m5-nano` lists the ids and
+prints examples. See `sfctl/README.md`.
 
 ## Development and verification
 

@@ -44,8 +44,6 @@ COMPONENTS = {
                        "82751e3a9b1fb5b5f7520e633ebb6ec414adb2e40539d7017aecdfc0e2b7e5f6"),
 }
 
-STEERED = "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-xylolabs-s130.gguf"
-STEERED_SHA = "3b3d8c48dda9e063bdc8108e11863afccfe9fcfbe314b672e13ddb48756d35ed"
 
 
 def payload(name):
@@ -64,8 +62,7 @@ class DownloadTests(unittest.TestCase):
         self.out = self.root / "gguf files"
         self.script = self.root / "download.sh"
         text = (ROOT / "download.sh").read_text()
-        steered = (None, STEERED, COMPONENTS["nano-best"][2], STEERED_SHA)
-        for _, name, size, sha in (*COMPONENTS.values(), steered):
+        for _, name, size, sha in COMPONENTS.values():
             data = payload(name)
             # Some files share their size: replace it together with the checksum.
             identity = f"EXPECTED_BYTES={size}; EXPECTED_SHA={sha}"
@@ -154,18 +151,6 @@ else:
 
     def test_other_components_create_no_default_link(self):
         self.assertIn("-m ", self.run_download("nano-smallest"))
-        self.assertFalse((self.root / LINK).exists())
-
-    def test_local_steered_model_is_verified_and_linked(self):
-        self.assertIn("com-steering/README.md", self.run_download("nano-steered", ok=False))
-        built = self.root / "home/.sf/m5/models" / STEERED
-        built.parent.mkdir(parents=True)
-        built.write_bytes(b"x" * len(payload(STEERED)))
-        self.assertIn("Checksum mismatch", self.run_download("nano-steered", ok=False))
-        self.assertFalse((self.out / STEERED).is_symlink())
-        built.write_bytes(payload(STEERED))
-        self.run_download("nano-steered")
-        self.assertEqual((self.out / STEERED).resolve(), built.resolve())
         self.assertFalse((self.root / LINK).exists())
 
     def test_help_and_invalid_target(self):

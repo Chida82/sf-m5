@@ -75,19 +75,25 @@ fi
 # info reads this checkout's config, with the service stopped.
 info_checks() {
     info=$(sfctl info "$1")
-    info_has() { printf '%s\n' "$info" | grep -qF "$1"; }
+    info_has() { printf '%s\n' "$info" | grep -qF -- "$1"; }
     check "info $1 names the address" info_has "http://127.0.0.1:$SF_PORT/v1/chat/completions"
     check "info $1 says it is stopped" info_has "State: stopped"
     described() { ! info_has "no description" && ! info_has "@VARIANT@"; }
     check "info $1 has a description and no placeholder" described
     bodies() {
         b=$(printf '%s\n' "$info" | sed -n "s/^  -d '\(.*\)'\$/\1/p")
-        [ "$(printf '%s\n' "$b" | wc -l)" -eq 2 ] || return 1
+        n=2
+        info_has "-steering: " && n=3
+        [ "$(printf '%s\n' "$b" | wc -l)" -eq $n ] || return 1
         printf '%s\n' "$b" | while read -r j; do
             printf '%s' "$j" | plutil -convert json -o /dev/null - || exit 1
         done
     }
     check "info $1 request bodies are valid JSON" bodies
+    steering_told() {
+        if info_has "-steering: "; then info_has '-steering","messages"'; else ! info_has "Steering is chosen"; fi
+    }
+    check "info $1 shows a steered request if and only if it has steering ids" steering_told
     # Each id, without the suffixes the server parses, is a literal of the source.
     known_ids() {
         l=$(printf '%s\n' "$info" | sed -n '/^Model ids/,/^$/s/^  \([^:]*\):.*/\1/p')
@@ -97,7 +103,8 @@ info_checks() {
             grep -qF "\"$b\"" "$root/ds4_server.c" "$root/ds4.c" ||
                 grep -qF "\"${b%-*}\"" "$root/ds4_server.c" "$root/ds4.c" || return 1
             case $i in *-steering)
-                case $SF_ARGS in *--steering-profile-on-request*) ;; *) return 1 ;; esac ;;
+                eval "own=\${SF_ARGS_${v:-}:-}"
+                case "$SF_ARGS $own" in *--steering-profile-on-request*) ;; *) return 1 ;; esac ;;
             esac
         done
     }
@@ -138,6 +145,8 @@ SF_MODEL_q2=q2:gguf/T-Q2.gguf
 SF_ARGS='--ctx 4096 --kv-disk-dir @HOME@/kv-@VARIANT@ --kv-disk-space-mb 1024'
 SF_ARGS_q2='--tokens 128 --kv-note @HOME@/n-@VARIANT@'
 SF_DESC_q2='the small one'
+SF_IDS_q4='t2-@VARIANT@: plain
+t2-@VARIANT@-steering: steered'
 EOF
 cat >"$tmp/bin/launchctl" <<'EOF'
 #!/bin/sh
@@ -250,6 +259,12 @@ list_q2() {
 check "list shows each variant, its state and description" list_q2
 info_old() { fx info t2-flash-q2 2>&1 | grep -qF "has no SF_IDS; run: sfctl update t2-flash"; }
 check "info on a config without ids points to update" info_old
+ids_q4() {
+    out=$(fx info t2-flash-q4) &&
+        printf '%s\n' "$out" | grep -qxF '  t2-q4-steering: steered' &&
+        printf '%s\n' "$out" | grep -qF '"model":"t2-q4-steering"'
+}
+check "SF_IDS_<variant> gives the ids of its variant alone" ids_q4
 running_q2() {
     git -C "$H/.sf/t2-flash/serve" -c init.defaultBranch=main init -q &&
         git -C "$H/.sf/t2-flash/serve" -c user.name=t -c user.email=t@t -c commit.gpgsign=false \

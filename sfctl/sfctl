@@ -112,6 +112,8 @@ is_variant() {
 variant_model() { eval "echo \"\${SF_MODEL_$1:-}\""; }
 # A variant's own arguments, appended to SF_ARGS; empty when the config sets none.
 variant_args() { [ -n "${1:-}" ] || return 0; eval "echo \"\${SF_ARGS_$1:-}\""; }
+# A variant's own model ids, else those of the service.
+variant_ids() { eval "echo \"\${SF_IDS_${1:-}:-\$SF_IDS}\""; }
 variant_names() {
     n=
     for x in $SF_VARIANTS; do n="$n $1-$x"; done
@@ -138,7 +140,7 @@ load_conf() {
     conf="$2/sfctl/sf-$1.conf"
     [ -f "$conf" ] || die "no config for $1: $conf"
     # cv, not v: callers keep their variant in v across this call.
-    for cv in $SF_VARIANTS; do unset "SF_MODEL_$cv" "SF_ARGS_$cv" "SF_DESC_$cv"; done
+    for cv in $SF_VARIANTS; do unset "SF_MODEL_$cv" "SF_ARGS_$cv" "SF_DESC_$cv" "SF_IDS_$cv"; done
     SF_PORT= SF_SERVER= SF_COMPONENTS= SF_ARGS= SF_VARIANTS= SF_DESC= SF_IDS=
     . "$conf"
     [ -n "$SF_PORT" ] && [ -n "$SF_SERVER" ] && [ -n "$SF_ARGS" ] ||
@@ -427,10 +429,11 @@ cmd_list() {
 cmd_info() {
     m=$1 v=${2:-}
     s=$(svc "$m" "$v")
-    [ -n "$SF_IDS" ] || die "the installed config of $m has no SF_IDS; run: sfctl update $m"
+    ids=$(variant_ids "$v" | sed "s/@VARIANT@/$v/g")
+    [ -n "$ids" ] || die "the installed config of $m has no SF_IDS; run: sfctl update $m"
     url="http://127.0.0.1:$SF_PORT"
-    ids=$(printf '%s\n' "$SF_IDS" | sed "s/@VARIANT@/$v/g")
     id=${ids%%:*}
+    steered=$(printf '%s\n' "$ids" | sed -n 's/^\([^: ]*-steering\):.*/\1/p' | head -n 1)
     cat <<EOF
 $s: $(service_desc "$m" "$v")
 State: $(service_state "$m" "$v")
@@ -459,6 +462,21 @@ curl -s $url/v1/messages \\
   -H 'Content-Type: application/json' \\
   -d '{"model":"$id","max_tokens":4096,"messages":[{"role":"user","content":"Hello"}]}'
 
+EOF
+    [ -z "$steered" ] || cat <<EOF
+Steering is chosen by each request, with the id alone: end the id in -steering to
+turn it on, leave the ending out to turn it off. Nothing to restart; thinking and
+every other field work the same.
+
+curl -s $url/v1/chat/completions \\
+  -H 'Content-Type: application/json' \\
+  -d '{"model":"$steered","messages":[{"role":"user","content":"Hello"}]}'
+
+One conversation stays in memory: the first request after a change of setting has
+its prompt read again, or loaded from the disk cache of that setting.
+
+EOF
+    cat <<EOF
 With thinking on, max_tokens also covers the reasoning: a low value can end the
 reply before any visible text. Details: docs/SERVER.md in the sf-$m repository.
 EOF
