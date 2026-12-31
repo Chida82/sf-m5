@@ -129,6 +129,9 @@ bool ds4_kvstore_parse_space(const char *s, uint64_t *bytes);
 bool ds4_kvstore_enable_ram(ds4_kvstore *kc, uint64_t bytes);
 /* False when a checkpoint of this size would go straight to disk instead. */
 bool ds4_kvstore_ram_fits(const ds4_kvstore *kc, uint64_t bytes);
+/* sf: peer keeps its new checkpoints in the same RAM, within the same budget.  Call
+ * with the lock that serializes both stores, or before any other use. */
+void ds4_kvstore_share_ram(ds4_kvstore *kc, ds4_kvstore *peer);
 /* Forget the checkpoint stored, or about to be stored, at path. */
 bool ds4_kvstore_discard(ds4_kvstore *kc, const char *path);
 void ds4_kvstore_close(ds4_kvstore *kc);

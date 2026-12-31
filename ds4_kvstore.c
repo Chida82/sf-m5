@@ -672,7 +672,11 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
  * Callers already serialize the calls on one store.  The writer thread shares
  * only the entry list and the entry states, under mu.  It never frees an entry:
  * callers do, once it is DONE, so an entry found by a lookup stays valid for the
- * whole call. */
+ * whole call.
+ *
+ * sf: two stores can share one tier, and so its budget: the plain and the steered
+ * one.  An entry belongs to one of them, is found only by it, and goes to its
+ * directory. */
 typedef enum {
     KV_RAM_IDLE,
     KV_RAM_QUEUED,
@@ -681,6 +685,7 @@ typedef enum {
 } kv_ram_state;
 
 typedef struct {
+    ds4_kvstore *kc;     /* the store it belongs to */
     ds4_kvstore_entry e; /* path: the file this entry would become */
     uint8_t *buf;        /* e.file_size bytes, read-only once queued */
     kv_ram_state state;
@@ -691,6 +696,7 @@ typedef struct {
 
 struct ds4_kvstore_ram {
     ds4_kvstore *kc;
+    ds4_kvstore *peer; /* the other store sharing the tier, or NULL */
     uint64_t budget;
     uint64_t bytes;
     kv_ram_entry **v; /* least recently used first */
@@ -789,7 +795,8 @@ static void *kv_ram_writer_main(void *arg) {
 }
 
 /* With mu held.  Makes room on disk and hands the entry to the writer. */
-static bool kv_ram_queue(ds4_kvstore *kc, kv_ram_entry *m) {
+static bool kv_ram_queue(kv_ram_entry *m) {
+    ds4_kvstore *kc = m->kc;
     if (m->state != KV_RAM_IDLE) return true;
     if (m->failed || !ds4_kvstore_file_size_fits(kc, m->e.text_bytes,
                                                  m->e.payload_bytes, 0, NULL, NULL))
@@ -801,8 +808,8 @@ static bool kv_ram_queue(ds4_kvstore *kc, kv_ram_entry *m) {
 }
 
 /* Whether an entry that leaves the tier goes to disk. */
-static bool kv_ram_worth_disk(const ds4_kvstore *kc, const kv_ram_entry *m) {
-    return m->e.hits > 0 || (!m->superseded && (int)m->e.tokens >= kc->opt.ram_keep_tokens);
+static bool kv_ram_worth_disk(const kv_ram_entry *m) {
+    return m->e.hits > 0 || (!m->superseded && (int)m->e.tokens >= m->kc->opt.ram_keep_tokens);
 }
 
 bool ds4_kvstore_ram_fits(const ds4_kvstore *kc, uint64_t bytes) {
@@ -815,7 +822,7 @@ static void kv_ram_supersede(ds4_kvstore *kc, const ds4_kvstore_eviction_context
     if (!r) return;
     pthread_mutex_lock(&r->mu);
     for (int i = 0; i < r->len; i++)
-        if (kv_cache_incoming_supersedes_continued(&r->v[i]->e, incoming)) r->v[i]->superseded = true;
+        if (r->v[i]->kc == kc && kv_cache_incoming_supersedes_continued(&r->v[i]->e, incoming)) r->v[i]->superseded = true;
     pthread_mutex_unlock(&r->mu);
 }
 
@@ -833,7 +840,7 @@ static bool kv_ram_make_room(ds4_kvstore *kc, uint64_t need) {
         kv_ram_entry *m = r->v[i];
         if (m->state != KV_RAM_IDLE) {
             i++;
-        } else if (kv_ram_worth_disk(kc, m) && kv_ram_queue(kc, m)) {
+        } else if (kv_ram_worth_disk(m) && kv_ram_queue(m)) {
             leaving += m->e.file_size;
             i++;
         } else {
@@ -880,6 +887,7 @@ static bool kv_ram_insert(ds4_kvstore *kc, const char *path, const char sha[41],
         return false;
     }
     memcpy(m->e.sha, sha, 41);
+    m->kc = kc;
     m->e.path = kv_xstrdup(path);
     m->e.file_size = len;
     m->buf = buf;
@@ -892,7 +900,7 @@ static bool kv_ram_insert(ds4_kvstore *kc, const char *path, const char sha[41],
     }
     r->v[r->len++] = m;
     r->bytes += len;
-    if (m->e.hits > 0) (void)kv_ram_queue(kc, m);
+    if (m->e.hits > 0) (void)kv_ram_queue(m);
     pthread_mutex_unlock(&r->mu);
     return true;
 }
@@ -908,7 +916,7 @@ static void kv_ram_reused(ds4_kvstore *kc, kv_ram_entry *m) {
                                 m->e.reason, m->e.ext_flags, m->e.tokens,
                                 m->e.hits, m->e.ctx_size, m->e.created_at,
                                 m->e.last_used, m->e.payload_bytes);
-        (void)kv_ram_queue(kc, m);
+        (void)kv_ram_queue(m);
     }
     for (int i = 0; i < r->len - 1; i++) {
         if (r->v[i] != m) continue;
@@ -965,6 +973,12 @@ bool ds4_kvstore_enable_ram(ds4_kvstore *kc, uint64_t bytes) {
     return true;
 }
 
+void ds4_kvstore_share_ram(ds4_kvstore *kc, ds4_kvstore *peer) {
+    if (!kc->ram || kc->ram->peer || !peer->enabled || peer->ram) return;
+    kc->ram->peer = peer;
+    peer->ram = kc->ram;
+}
+
 static bool kv_ram_forget(ds4_kvstore *kc, const char *path) {
     if (!kc->ram) return false;
     pthread_mutex_lock(&kc->ram->mu);
@@ -979,13 +993,14 @@ bool ds4_kvstore_discard(ds4_kvstore *kc, const char *path) {
     return unlink(path) == 0 || found;
 }
 
-/* What was not reused goes the same way as when the tier is full. */
+/* What was not reused goes the same way as when the tier is full.  Closing one
+ * of two stores that share the tier ends it for both. */
 static void kv_ram_close(ds4_kvstore *kc) {
     struct ds4_kvstore_ram *r = kc->ram;
     if (!r) return;
     pthread_mutex_lock(&r->mu);
     for (int i = 0; i < r->len; i++)
-        if (kv_ram_worth_disk(kc, r->v[i])) (void)kv_ram_queue(kc, r->v[i]);
+        if (kv_ram_worth_disk(r->v[i])) (void)kv_ram_queue(r->v[i]);
     r->stop = true;
     pthread_cond_signal(&r->cv);
     pthread_mutex_unlock(&r->mu);
@@ -994,8 +1009,9 @@ static void kv_ram_close(ds4_kvstore *kc) {
     free(r->v);
     pthread_cond_destroy(&r->cv);
     pthread_mutex_destroy(&r->mu);
+    if (r->peer) r->peer->ram = NULL;
+    r->kc->ram = NULL;
     free(r);
-    kc->ram = NULL;
 }
 
 void ds4_kvstore_close(ds4_kvstore *kc) {
@@ -1599,7 +1615,7 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     if (kc->ram) {
         pthread_mutex_lock(&kc->ram->mu);
         for (int i = 0; i < kc->ram->len; i++) {
-            if (kc->ram->v[i]->discard) continue;
+            if (kc->ram->v[i]->kc != kc || kc->ram->v[i]->discard) continue;
             ds4_kvstore_entry e = kc->ram->v[i]->e;
             e.path = kv_xstrdup(e.path);
             kv_cache_push(kc, e);

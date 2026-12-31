@@ -22185,6 +22185,10 @@ struct ds4_engine {
     float *directional_steering_dirs;
     float directional_steering_attn_scale;
     float directional_steering_ffn_scale;
+    float *m5_steer_dirs;                /* sf: steering profile, [n_blocks][E], or NULL */
+    bool m5_steer_block[DS4_MAX_LAYER];  /* blocks with a direction */
+    float m5_steer_scale;
+    char *m5_steer_path;
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
@@ -26097,6 +26101,8 @@ typedef struct {
     float *snap_gdp_q_hist[DS4_MAX_LAYER];
     float *snap_gdp_k_hist[DS4_MAX_LAYER];
     float *snap_gdp_v_hist[DS4_MAX_LAYER];
+    const float *steer_dirs;         /* sf: the engine's steering profile, or NULL */
+    float steer_scale;
 } mistral5_ref_state;
 
 static void mistral5_ref_state_init(mistral5_ref_state *st, uint32_t cap);
@@ -26244,6 +26250,10 @@ typedef struct {
     ds4_gpu_tensor *mtp_snap_gdp_v_hist[DS4_MAX_LAYER];
     bool            mtp_state_swapped;
     uint32_t        mtp_h_rows;
+    ds4_gpu_tensor *steer_dirs;     /* sf: steering profile, or NULL */
+    const bool     *steer_block;    /* the engine's */
+    bool            steer_on;       /* the session's switch */
+    float           steer_scale;
 } ds4_m5_gpu_graph;
 
 static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -26264,6 +26274,7 @@ static bool m5_graph_mtp_predict(ds4_m5_gpu_graph *g, const ds4_model *m, const 
 static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                     uint32_t h_row, int tok, float *logits_out, int32_t *argmax_out);
 static void m5_graph_snap_restore(ds4_m5_gpu_graph *g);
+static bool m5_graph_steer(const ds4_m5_gpu_graph *g, ds4_gpu_tensor *x, uint32_t il, uint32_t T);
 #endif
 
 struct ds4_session {
@@ -26271,6 +26282,7 @@ struct ds4_session {
     ds4_dist_session *distributed;
     uint64_t tp_session_id;
     mistral5_ref_state m5_state;
+    bool steering_on;        /* sf: the engine's profile applies to this session */
     bool m5_state_ready;
     bool m5_argmax_valid;
     int m5_argmax_tok;
@@ -29360,6 +29372,7 @@ static void mistral5_ref_forward_token(const ds4_model *m, const ds4_weights *w,
             } else {
                 mistral5_ref_attention(m, l, il, st, normed, pos, u);
             }
+            cpu_directional_steering_project_rows(u, st->steer_dirs, il, 1, st->steer_scale);
             m5_wr_write(R, u, qwen4_ref_f32(m, l->m5_attn_write),
                         qwen4_ref_f32(m, l->m5_attn_retain), WR, E,
                         g_ds4_m5.wide_residual_max_forget);
@@ -29369,6 +29382,7 @@ static void mistral5_ref_forward_token(const ds4_model *m, const ds4_weights *w,
             m5_wr_read(tmp, R, qwen4_ref_f32(m, l->m5_ffn_read), WR, E);
             qwen4_ref_rms(normed, tmp, qwen4_ref_f32(m, l->ffn_norm), E, DS4_RMS_EPS);
             mistral5_ref_dense_ffn(m, l, normed, u);
+            cpu_directional_steering_project_rows(u, st->steer_dirs, il, 1, st->steer_scale);
             m5_wr_write(R, u, qwen4_ref_f32(m, l->m5_ffn_write),
                         qwen4_ref_f32(m, l->m5_ffn_retain), WR, E,
                         g_ds4_m5.wide_residual_max_forget);
@@ -29378,6 +29392,7 @@ static void mistral5_ref_forward_token(const ds4_model *m, const ds4_weights *w,
             m5_wr_read(tmp, R, qwen4_ref_f32(m, l->m5_ffn_read), WR, E);
             qwen4_ref_rms(normed, tmp, qwen4_ref_f32(m, l->ffn_norm), E, DS4_RMS_EPS);
             mistral5_ref_moe(m, l, rx, normed, u);
+            cpu_directional_steering_project_rows(u, st->steer_dirs, il, 1, st->steer_scale);
             m5_wr_write(R, u, qwen4_ref_f32(m, l->m5_ffn_write),
                         qwen4_ref_f32(m, l->m5_ffn_retain), WR, E,
                         g_ds4_m5.wide_residual_max_forget);
@@ -29728,6 +29743,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_rank);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
+    ds4_gpu_tensor_free(g->steer_dirs);
     ds4_gpu_tensor_free(g->ssd_guess_R);
     ds4_gpu_tensor_free(g->ssd_guess_logits);
     ds4_gpu_tensor_free(g->ssd_split_counts);
@@ -31654,6 +31670,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                         T, pos0, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, g_ds4_m5.dsa_top_k);
                 ok = ok && m5_graph_dense_mm(g->u, m, l->attn_output, g->o_buf, T);
             }
+            ok = ok && m5_graph_steer(g, g->u, il, T);
             ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, NULL, m->map, m->size,
                     l->m5_attn_write->abs_offset, l->m5_attn_retain->abs_offset, T, E, WR, max_forget);
         }
@@ -31665,6 +31682,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && m5_graph_dense_mm(g->ffn_h, m, l->ffn_up, g->normed, T);
             ok = ok && ds4_gpu_m5_sqrelu_tensor(g->ffn_h, T * FD, g_ds4_m5.sqrelu_clamp);
             ok = ok && m5_graph_dense_mm(g->u, m, l->ffn_down, g->ffn_h, T);
+            ok = ok && m5_graph_steer(g, g->u, il, T);
             ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, NULL, m->map, m->size,
                     l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
         } else if (is_moe) {
@@ -31689,6 +31707,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && m5_graph_dense_mm(g->ffn_h, m, l->ffn_up_shexp, g->normed, T);
             ok = ok && ds4_gpu_m5_sqrelu_tensor(g->ffn_h, T * FE, g_ds4_m5.sqrelu_clamp);
             ok = ok && m5_graph_dense_mm(g->u_sh, m, l->ffn_down_shexp, g->ffn_h, T);
+            ok = ok && m5_graph_steer(g, g->u_sh, il, T);
             if (g->ssd_streaming) {
                 /* The next router on a copy of the residual that lacks only the
                  * routed experts: about 80% of its choices are the real ones. */
@@ -31761,6 +31780,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->routed_norm, g->routed_acc, m->map, m->size,
                     l->m5_moe_up_norm->abs_offset, T, LD, 0, DS4_RMS_EPS);
             ok = ok && m5_graph_dense_mm(g->u, m, l->m5_moe_up_proj, g->routed_norm, T);
+            ok = ok && m5_graph_steer(g, g->u, il, T);
             ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, g->u_sh, m->map, m->size,
                     l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
         }
@@ -32101,6 +32121,197 @@ int ds4_engine_write_live_experts(ds4_engine *e) {
 }
 #endif
 
+/* sf: a steering profile (.sfsteer): "SFSTEER1", the header length (uint32, little
+ * endian), a JSON header, then one f32 row per GGUF block. Same container as
+ * sf-ds4-1flash with another site. com-steering/make_profile.py writes it. The
+ * engine reads "site", "layers", "width" and the slot's "scale" and "phase"; the
+ * other keys are provenance. */
+#define M5_STEER_SITE "m5_residual_write"
+#define M5_STEER_DIR "com-steering/profiles"
+
+static const char *sfp_ws(const char *p) {
+    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
+    return p;
+}
+
+/* p at '"': just past the closing quote, NULL when unterminated. */
+static const char *sfp_skip_string(const char *p) {
+    for (p++; *p; p++) {
+        if (*p == '\\') {
+            if (!*++p) return NULL;
+        } else if (*p == '"') {
+            return p + 1;
+        }
+    }
+    return NULL;
+}
+
+/* p at a value: just past it, NULL on malformed input. */
+static const char *sfp_skip_value(const char *p) {
+    p = sfp_ws(p);
+    if (*p == '"') return sfp_skip_string(p);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                if (!(p = sfp_skip_string(p))) return NULL;
+                continue;
+            }
+            if (*p == '{' || *p == '[') depth++;
+            else if ((*p == '}' || *p == ']') && --depth == 0) return p + 1;
+            p++;
+        }
+        return NULL;
+    }
+    const char *start = p;
+    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+    return p == start ? NULL : p;
+}
+
+/* obj at '{': the value of its own key `key` (not a nested one), or NULL. */
+static const char *sfp_key(const char *obj, const char *key) {
+    const char *p = sfp_ws(obj);
+    if (*p != '{') return NULL;
+    p = sfp_ws(p + 1);
+    const size_t klen = strlen(key);
+    while (*p == '"') {
+        const char *k = p + 1, *end = sfp_skip_string(p);
+        if (!end) return NULL;
+        p = sfp_ws(end);
+        if (*p != ':') return NULL;
+        p = sfp_ws(p + 1);
+        if ((size_t)(end - 1 - k) == klen && !memcmp(k, key, klen)) return p;
+        if (!(p = sfp_skip_value(p))) return NULL;
+        p = sfp_ws(p);
+        if (*p != ',') return NULL;
+        p = sfp_ws(p + 1);
+    }
+    return NULL;
+}
+
+static bool sfp_number(const char *v, double *out) {
+    char *end = NULL;
+    if (!v) return false;
+    *out = strtod(v, &end);
+    return end != v && *out > -1e6 && *out < 1e6; /* also false for NaN and infinities */
+}
+
+static bool sfp_is(const char *v, const char *want) {
+    const size_t n = strlen(want);
+    return v && *v == '"' && !strncmp(v + 1, want, n) && v[n + 1] == '"';
+}
+
+static bool m5_steering_load(ds4_engine *e, const char *arg) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s", arg);
+    if (access(path, R_OK) != 0) snprintf(path, sizeof(path), M5_STEER_DIR "/%s.sfsteer", arg);
+    const uint32_t L = g_ds4_m5.n_blocks, E = DS4_N_EMBD;
+    const uint64_t bytes = (uint64_t)L * E * sizeof(float);
+    FILE *fp = fopen(path, "rb");
+    unsigned char head[12];
+    char *json = NULL;
+    float *dirs = NULL;
+    const char *why = NULL;
+    struct stat st;
+    if (!fp) {
+        fprintf(stderr, "ds4: steering profile %s: no such file, and no %s\n", arg, path);
+        return false;
+    }
+    if (fread(head, 1, 12, fp) != 12 || memcmp(head, "SFSTEER1", 8) != 0) {
+        why = "not a steering profile";
+        goto done;
+    }
+    const uint32_t jlen = (uint32_t)head[8] | (uint32_t)head[9] << 8 |
+                          (uint32_t)head[10] << 16 | (uint32_t)head[11] << 24;
+    if (jlen == 0 || jlen > (1u << 20)) {
+        why = "bad header length";
+        goto done;
+    }
+    json = xmalloc((size_t)jlen + 1);
+    if (fread(json, 1, jlen, fp) != jlen) {
+        why = "truncated header";
+        goto done;
+    }
+    json[jlen] = '\0';
+    double layers = 0.0, width = 0.0, scale = 0.0;
+    if (!sfp_is(sfp_key(json, "site"), M5_STEER_SITE) ||
+        !sfp_number(sfp_key(json, "layers"), &layers) || layers != (double)L ||
+        !sfp_number(sfp_key(json, "width"), &width) || width != (double)E) {
+        fprintf(stderr, "ds4: %s: made for another model: this one needs site \"" M5_STEER_SITE
+                        "\", layers %u, width %u\n", path, L, E);
+        why = "refused";
+        goto done;
+    }
+    /* One direction at a constant strength, thinking and answer alike. Anything
+     * else is refused, so that a profile never runs as something it is not. */
+    const char *slot = sfp_key(json, "slots");
+    slot = slot && *slot == '[' ? sfp_ws(slot + 1) : NULL;
+    const char *end = slot && *slot == '{' ? sfp_skip_value(slot) : NULL;
+    if (!end || *sfp_ws(end) != ']' || sfp_key(json, "closure") || sfp_key(slot, "decay_tokens") ||
+        !sfp_is(sfp_key(slot, "phase"), "both") ||
+        !sfp_number(sfp_key(slot, "scale"), &scale) || scale == 0.0) {
+        why = "needs exactly one slot, with a nonzero scale and phase \"both\"";
+        goto done;
+    }
+    if (fstat(fileno(fp), &st) != 0 || (uint64_t)st.st_size != 12u + jlen + bytes) {
+        why = "the size does not match the header";
+        goto done;
+    }
+    dirs = xmalloc((size_t)bytes);
+    if (fread(dirs, 1, (size_t)bytes, fp) != (size_t)bytes) {
+        why = "read error";
+        goto done;
+    }
+    for (uint32_t il = 0; il < L; il++) {
+        double n2 = 0.0;
+        for (uint32_t i = 0; i < E; i++) {
+            const float *v = dirs + (uint64_t)il * E + i;
+            uint32_t bits;
+            memcpy(&bits, v, sizeof(bits)); /* fast-math folds isfinite() */
+            if ((bits & 0x7f800000u) == 0x7f800000u) {
+                why = "a value is not finite";
+                goto done;
+            }
+            n2 += (double)*v * *v;
+        }
+        if (n2 != 0.0 && (n2 < 0.98 || n2 > 1.02)) {
+            why = "every row must have length 1 or be all zero";
+            goto done;
+        }
+        e->m5_steer_block[il] = n2 != 0.0;
+    }
+    e->m5_steer_dirs = dirs;
+    e->m5_steer_scale = (float)scale;
+    e->m5_steer_path = ds4_strdup(path);
+    dirs = NULL;
+    fprintf(stderr, "ds4: steering profile %s: scale %g\n", path, scale);
+done:
+    if (why) fprintf(stderr, "ds4: %s: %s\n", path, why);
+    free(dirs);
+    free(json);
+    fclose(fp);
+    return !why;
+}
+
+#ifndef DS4_NO_GPU
+static bool m5_graph_steer_init(ds4_m5_gpu_graph *g, const ds4_engine *e) {
+    if (!e->m5_steer_dirs) return true;
+    const uint64_t bytes = (uint64_t)g_ds4_m5.n_blocks * DS4_N_EMBD * sizeof(float);
+    g->steer_block = e->m5_steer_block;
+    g->steer_on = true;
+    g->steer_scale = e->m5_steer_scale;
+    g->steer_dirs = ds4_gpu_tensor_alloc(bytes);
+    return g->steer_dirs && ds4_gpu_tensor_write(g->steer_dirs, 0, e->m5_steer_dirs, bytes) != 0;
+}
+
+/* sf: x is what one matrix of block il writes to the wide residual, [T][E]. Taking
+ * the direction out of it here equals taking it out of that matrix. */
+static bool m5_graph_steer(const ds4_m5_gpu_graph *g, ds4_gpu_tensor *x, uint32_t il, uint32_t T) {
+    if (!g->steer_on || !g->steer_block[il]) return true;
+    return ds4_gpu_directional_steering_project_tensor(x, g->steer_dirs, il, DS4_N_EMBD, T, g->steer_scale) != 0;
+}
+#endif
+
 static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prompt,
                                      bool use_gpu) {
     const ds4_model *model = &e->model;
@@ -32134,7 +32345,7 @@ static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prom
             free(all_logits); free(seq);
             return 1;
         }
-        bool ok = true;
+        bool ok = m5_graph_steer_init(&g, e);
         const uint32_t step_cap = g.cap_tokens;
         for (uint32_t i = 0; i < n && ok; ) {
             const uint32_t step = (n - i < step_cap) ? (n - i) : step_cap;
@@ -32158,6 +32369,8 @@ static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prom
         (void)use_gpu;
         mistral5_ref_state st;
         mistral5_ref_state_init(&st, n);
+        st.steer_dirs = e->m5_steer_dirs;
+        st.steer_scale = e->m5_steer_scale;
         for (uint32_t i = 0; i < n; i++) {
             mistral5_ref_forward_token(model, weights, &st, seq[i], i,
                                        all_logits + (size_t)i * DS4_N_VOCAB);
@@ -33633,6 +33846,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
+    if (opt->steering_profile) {
+        const bool one_mac = opt->tp.role == DS4_TP_NONE && opt->distributed.role == DS4_DISTRIBUTED_NONE;
+        if (!one_mac) fprintf(stderr, "ds4: --steering-profile does not work with tensor-parallel or distributed roles\n");
+        if (!one_mac || !m5_steering_load(e, opt->steering_profile)) {
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
     if (engine_classify_multi_tier(e, NULL) != 0) {
         fprintf(stderr, "ds4: failed to classify multi-tier placement\n");
         ds4_engine_close(e);
@@ -34607,6 +34829,8 @@ void ds4_engine_close(ds4_engine *e) {
     ds4_release_instance_lock();
     free(e->directional_steering_dirs);
     free(e->directional_steering_file);
+    free(e->m5_steer_dirs);
+    free(e->m5_steer_path);
     free(e->model_path);
     free(e);
 }
@@ -34761,6 +34985,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->prefill_cap = ds4_prefill_cap_for_prompt(ctx_size,
                                                      e->prefill_chunk);
         mistral5_ref_state_init(&s->m5_state, (uint32_t)ctx_size);
+        s->m5_state.steer_dirs = e->m5_steer_dirs;
+        s->m5_state.steer_scale = e->m5_steer_scale;
+        s->steering_on = e->m5_steer_dirs != NULL;
         s->m5_state_ready = true;
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
@@ -34796,6 +35023,11 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             fprintf(stderr, "ds4: retrying Mistral 5 allocation with a %u-token prefill batch\n", cap);
         }
         s->m5_graph_ready = true;
+        if (!m5_graph_steer_init(&s->m5_graph, e)) {
+            ds4_session_free(s);
+            return 1;
+        }
+        s->steering_on = e->m5_steer_dirs != NULL;
         if (e->tp.active) {
             s->m5_graph.tp_world = 2u;
             s->m5_graph.tp_rank = (uint32_t)e->tp.rank;
@@ -38458,6 +38690,36 @@ int ds4_session_pos(ds4_session *s) {
 
 bool ds4_session_checkpoint_valid(const ds4_session *s) {
     return s && s->checkpoint_valid;
+}
+
+bool ds4_session_steering(const ds4_session *s) {
+    return s && s->steering_on;
+}
+
+const char *ds4_engine_steering_profile_path(const ds4_engine *e) {
+    return e ? e->m5_steer_path : NULL;
+}
+
+/* sf: a change drops the live KV, so no state computed under one setting is read
+ * under the other. */
+int ds4_session_set_steering(ds4_session *s, bool on) {
+    if (!s) return 1;
+    if (s->steering_on == on) return 0;
+    if (on && !s->engine->m5_steer_dirs) {
+        fprintf(stderr, "ds4: steering needs a loaded profile\n");
+        return 1;
+    }
+    ds4_session_invalidate(s);
+    s->steering_on = on;
+    if (s->m5_state_ready) s->m5_state.steer_dirs = on ? s->engine->m5_steer_dirs : NULL;
+#ifndef DS4_NO_GPU
+    if (s->m5_graph_ready) s->m5_graph.steer_on = on;
+#endif
+    return 0;
+}
+
+void ds4_session_set_test_steering(ds4_session *s, bool on) {
+    if (s) s->steering_on = on;
 }
 
 ds4_session *ds4_session_new_test_checkpoint(const int *tokens, int n) {

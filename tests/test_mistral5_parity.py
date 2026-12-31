@@ -17,13 +17,17 @@ import base64
 import json
 import math
 import os
+import random
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1101,6 +1105,217 @@ def test_ssd_read_ahead(tmp: str) -> None:
     print(f"[PASS] SSD read-ahead ({gpu}, 4 MoE layers, 32/33 slots, decode tail)")
 
 
+def test_steering_profile(tmp: str) -> None:
+    """--steering-profile edits what each block writes: the same as taking the
+    direction out of the writing matrices, on every route. Other profiles are refused."""
+    rng = random.Random(140)
+    cfg = m5c.mini_config(with_dsa=True, with_mtp=True)
+    dim, scale = cfg["dim"], 1.3
+    weights = m5c.make_synthetic_weights(cfg)
+    writers = ("gdp_out", "attn_output", "ffn_down", "ffn_down_shexp", "moe_up_proj")
+    layers = 1 + max(int(n.split(".")[1]) for n in weights if n.startswith("blk."))
+
+    rows = [[0.0] * dim]  # block 0 has no direction
+    for _ in range(layers - 1):
+        v = [rng.gauss(0, 1) for _ in range(dim)]
+        norm = math.sqrt(sum(x * x for x in v))
+        rows.append([x / norm for x in v])
+    data = b"".join(array.array("f", r).tobytes() for r in rows)
+
+    def profile(name: str, payload: bytes = data, **over) -> str:
+        head = {"site": "m5_residual_write", "layers": layers, "width": dim,
+                "slots": [{"scale": scale, "phase": "both"}], **over}
+        js = json.dumps(head).encode()
+        path = os.path.join(tmp, name)
+        with open(path, "wb") as f:
+            f.write(b"SFSTEER1" + struct.pack("<I", len(js)) + js + payload)
+        return path
+
+    def write(path: str, bake: bool) -> None:
+        w = m5c.GGUFWriter()
+        m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens(cfg["vocab_size"], 64))
+        edited = 0
+        for name, (shape, arr, _) in weights.items():
+            part = name.split(".")
+            if bake and part[0] == "blk" and part[2] in writers:
+                b, cols = rows[int(part[1])], shape[0]
+                assert shape[1] == dim, (name, shape)
+                arr = array.array("f", arr)
+                for c in range(cols):
+                    dot = sum(b[r] * arr[r * cols + c] for r in range(dim))
+                    for r in range(dim):
+                        arr[r * cols + c] -= scale * b[r] * dot
+                edited += 1
+            w.add_tensor(name, shape, m5c.QTYPE_F32, arr.tobytes())
+        assert not bake or edited == 11, edited  # 5 mixers, 2 dense FFN, 2 MoE of 2
+        w.write(path)
+
+    base, baked = os.path.join(tmp, "steer.gguf"), os.path.join(tmp, "steer-baked.gguf")
+    write(base, False)
+    write(baked, True)
+    good = profile("good.sfsteer")
+    lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
+    gpu = detect_gpu_flag()
+
+    def logits(gguf: str, *args: str, chunk: int = 8) -> array.array:
+        out = os.path.join(tmp, "steer.bin")
+        run([DS4_BIN, "-m", gguf, "--first-token-test", "-p", "Hi", *args],
+            env={**lock_env, "DS4_M5_FT_TOKENS": "1,65,66,67,68,69,70,71", "DS4_M5_FT_OUT": out,
+                 "DS4_M5_FT_CHUNK": str(chunk)})
+        return load_f32(out)
+
+    def far(a, b) -> float:
+        return max(abs(x - y) for x, y in zip(a, b))
+
+    want = logits(baked, "--cpu")
+    assert far(want, logits(base, "--cpu")) > 1e-2, "the direction does nothing on this Mini"
+    steer = ("--steering-profile", good)
+    assert far(want, logits(base, "--cpu", *steer)) < 5e-5
+    if gpu:
+        ssd = ("--ssd-streaming", "--ssd-streaming-cache-experts", "8")
+        for extra in ((), ssd):
+            for chunk in (8, 3, 1):
+                d = far(want, logits(base, gpu, *steer, *extra, chunk=chunk))
+                assert d < 1e-4, f"chunk {chunk} {extra}: {d}"
+
+    gen = ["-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
+    text = [run([DS4_BIN, dev, "-m", gguf, *gen, *args], env=lock_env, binary=True).stdout
+            for dev in ("--cpu", gpu) if dev
+            for gguf, args in ((baked, ()), (base, steer), (base, (*steer, "--mtp-timing")))]
+    assert len(set(text)) == 1, text
+
+    slot = {"scale": scale, "phase": "both"}
+    for bad in (
+        profile("site.sfsteer", site="v41_attn_input_weighted_fold_post_engram"),
+        profile("width.sfsteer", width=dim * 2),
+        profile("layers.sfsteer", layers=layers + 1),
+        profile("two.sfsteer", data * 2, slots=[slot, slot]),
+        profile("phase.sfsteer", slots=[{"scale": scale, "phase": "think"}]),
+        profile("zero.sfsteer", slots=[{"scale": 0, "phase": "both"}]),
+        profile("closure.sfsteer", closure={"scale": 0.4}),
+        profile("cut.sfsteer", data[:-4]),
+        profile("long.sfsteer", data + b"0000"),
+        profile("norm.sfsteer", data[:-4 * dim] + array.array("f", [1.0] * dim).tobytes()),
+        profile("nan.sfsteer", data[:-4] + struct.pack("<f", math.nan)),
+        base, os.path.join(tmp, "absent"),
+    ):
+        p = subprocess.run([DS4_BIN, "--cpu", "-m", base, *gen, "--steering-profile", bad],
+                           env={**os.environ, **lock_env}, capture_output=True, text=True)
+        assert p.returncode == 1 and os.path.basename(bad) in p.stderr, (bad, p.returncode, p.stderr)
+    print(f"[PASS] steering profile: {'CPU, GPU, SSD streaming' if gpu else 'CPU'} and MTP equal the edited weights; 13 bad profiles refused")
+
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] steering per request (sf-m5-server not built)")
+        return
+    kv = os.path.join(tmp, "steer-kv")
+    plain, steered = "mistral-5-mini-chat", "mistral-5-mini-chat-steering"
+    on_request = ("--steering-profile-on-request", good)
+    disk = ("--kv-disk-dir", kv, "--kv-cache-min-tokens", "1", "--kv-cache-boundary-trim-tokens", "0",
+            "--kv-cache-boundary-align-tokens", "1")
+
+    def serve(gguf: str, args: tuple, use) -> str:
+        """use(ask) on a server; its log. ask(model, prompt) is (text, cached tokens)."""
+        port = _free_port()
+        base_url = f"http://127.0.0.1:{port}/v1"
+
+        def ask(model: str, prompt: str) -> tuple:
+            r = _http_json(base_url + "/chat/completions", {
+                "model": model, "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0, "max_tokens": 24, "ignore_eos": True})
+            assert r["model"] == model, r["model"]
+            return r["choices"][0]["message"]["content"], r["usage"]["prompt_tokens_details"]["cached_tokens"]
+        ask.url = base_url
+        with tempfile.TemporaryFile(mode="w+") as log:
+            proc = subprocess.Popen([DS4_SERVER_BIN, gpu or "--cpu", "-m", gguf, "--ctx", "256", "--host", "127.0.0.1",
+                                     "--port", str(port), *args], stdout=log, stderr=log,
+                                    env={**os.environ, "DS4_LOCK_FILE": os.path.join(tmp, f"steer{port}.lock")})
+            try:
+                for _ in range(100):
+                    assert proc.poll() is None, (log.seek(0), log.read())
+                    try:
+                        _http_json(base_url + "/models")
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                use(ask)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=20)
+            log.seek(0)
+            return log.read()
+
+    def status(ask, model: str) -> tuple:
+        try:
+            ask(model, "x")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+        return 200, ""
+
+    prompts = ["Hello Mistral", "Hello Mistral, go on", "abc", "One more, and longer than the others"]
+    want = {}
+
+    def reference(model: str):
+        def use(ask) -> None:
+            for q in prompts:
+                want[model, q] = ask(plain, q)[0]
+            code, body = status(ask, steered)
+            assert code == 400 and "--steering-profile-on-request" in body, (code, body)
+        return use
+    serve(base, (), reference(plain))
+    serve(baked, (), reference(steered))
+    assert all(want[plain, q] != want[steered, q] for q in prompts), want
+
+    def alternate(ask) -> None:
+        ids = [m["id"] for m in _http_json(ask.url + "/models")["data"]]
+        assert steered in ids and plain in ids and len(ids) == 6, ids
+        for q in prompts:
+            for model in (plain, steered, steered, plain):
+                assert ask(model, q)[0] == want[model, q], (model, q)
+        for bad, why in (("mistral-5-steered", "mistral-5-nano-steering"), ("foo-steering", "unknown model")):
+            code, body = status(ask, bad)
+            assert code == 400 and why in body, (bad, code, body)
+
+    def together(ask) -> None:
+        jobs = [(m, q) for q in prompts for m in (plain, steered)]
+        got: dict = {}
+        threads = [threading.Thread(target=lambda j=j: got.update({j: ask(*j)[0]})) for j in jobs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert got == want, got
+
+    for extra in ((), ("--mtp-timing",), disk, (*disk, "--kv-ram-space", "64MB"), ("--batched-session", "2")):
+        shutil.rmtree(kv, ignore_errors=True)
+        serve(base, (*on_request, *extra), alternate)
+        if "--kv-disk-dir" in extra:
+            # After a restart each setting finds its own checkpoints, and only those.
+            log = serve(base, (*on_request, *extra), alternate)
+            assert "kv cache hit" in log, log
+            assert os.path.exists(os.path.join(kv, "steering", "PROFILE"))
+            for d in (kv, os.path.join(kv, "steering")):
+                assert any(f.endswith(".kv") for f in os.listdir(d)), d
+    serve(base, (*on_request, "--batched-session", "2"), together)
+
+    # A change of setting saves the conversation it drops.
+    shutil.rmtree(kv, ignore_errors=True)
+    log = serve(base, (*on_request, *disk), lambda ask: (ask(plain, "abc"), ask(steered, "abc")))
+    assert "reason=evict" in log and "reason=shutdown" in log, log
+
+    # A changed profile empties the steered store and nothing else.
+    other = profile("other.sfsteer", source="other")
+    serve(base, (*on_request, *disk), alternate)
+    kept = {f for f in os.listdir(kv) if f.endswith(".kv")}
+    log = serve(base, ("--steering-profile-on-request", other, *disk), lambda ask: None)
+    assert "profile changed" in log, log
+    assert not any(f.endswith(".kv") for f in os.listdir(os.path.join(kv, "steering")))
+    assert kept and kept <= set(os.listdir(kv))
+    p = subprocess.run([DS4_SERVER_BIN, "-m", base, *steer], env={**os.environ, **lock_env}, capture_output=True, text=True)
+    assert p.returncode == 2 and "--steering-profile-on-request" in p.stderr, p.stderr
+    print("[PASS] steering per request: plain and steered answers equal the plain and the edited weights "
+          "with one session, MTP, disk and RAM cache, restart, two sessions")
+
+
 def test_metal_kv_growth(tmp: str) -> None:
     if detect_gpu_flag() != "--metal":
         return
@@ -1124,7 +1339,7 @@ def test_kvstore_ram_tier(tmp: str) -> None:
     gguf = os.path.join(tmp, "kvstore.gguf")
     run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32", "--with-dsa"])
     for backend in ("cpu", "metal") if detect_gpu_flag() == "--metal" else ("cpu",):
-        run([os.path.join(REPO_ROOT, "ds4_test"), "--kvstore-ram-tier"],
+        run([os.path.join(REPO_ROOT, "ds4_test"), "--kvstore-ram-tier", "--kvstore-shared-ram"],
             env={"DS4_TEST_MODEL": gguf, "DS4_TEST_BACKEND": backend,
                  "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
     print("[PASS] KV checkpoints are written once, and only when reused with a RAM tier")
@@ -1890,6 +2105,7 @@ def main() -> None:
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
+        test_steering_profile(tmp)
         test_metal_kv_growth(tmp)
         test_kvstore_ram_tier(tmp)
         test_server_and_snapshot_roundtrip(tmp)

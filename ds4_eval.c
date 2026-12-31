@@ -1193,6 +1193,7 @@ typedef struct {
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
     int ssd_streaming_keep_locked_sec;
+    const char *steering_profile;
     const char *ssd_streaming_copy;
     uint64_t simulate_used_memory_bytes;
     int soft_limit_reply_budget;
@@ -1695,6 +1696,8 @@ static eval_config parse_options(int argc, char **argv) {
             c.pause_ms = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.threads = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--steering-profile")) {
+            c.steering_profile = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--backend")) {
             c.backend = parse_backend(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--metal")) {
@@ -4823,6 +4826,7 @@ int main(int argc, char **argv) {
         .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
         .ssd_streaming_keep_locked_sec = cfg.ssd_streaming_keep_locked_sec,
         .ssd_streaming_copy = cfg.ssd_streaming_copy,
+        .steering_profile = cfg.steering_profile,
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,

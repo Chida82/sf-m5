@@ -35,3 +35,19 @@ blocks. The per-lever strengths the original team used are near-equal across the
 three columns (e.g. block 20 `[0.551, 0.557, 0.558]`), which is why a rank-1
 projection captures almost all of it — and why higher rank adds little (see
 `investigation.md`).
+
+## Where they are now
+
+Extracted on 2026-12-21 and 22 from the `main` of each repository; the revision was not
+recorded then. This is `main` on 2026-12-31:
+
+| Tag | Revision | Notes |
+|---|---|---|
+| base | `001e8a39` | 2026-12-21 |
+| xylolabs | not readable without an account | removed, private or gated: the npz files may be the only copy |
+| kitaniai | `c6818247` | 2026-12-17 |
+| heretic | `10de1c68` | 2026-12-18 |
+| spellbreak | `be556df0` | 2026-12-29, changed after the extraction |
+
+The vectors, the datasets, the hand labels and the runs are in the private repository
+`Chida82/sf-m5-steering-eval`.

@@ -4,39 +4,40 @@ How refusal-steering is done for Mistral 5 Nano, and how to reproduce the
 analysis. Mirrors `sf-ds4-1flash/com-steering`, but the **mechanism is
 different** — read the next section before assuming anything carries over.
 
-## Mistral 5 has no runtime steering — we bake into the weights
+## One edit, two ways to apply it
 
-In `sf-ds4-1flash` steering is a **runtime profile** (`.sfsteer`,
-`--dir-steering-file`): direction vectors are added to activations during
-generation, with per-phase scale and decay.
-
-**This does not work on m5.** Per `sf-m5/AGENTS.md`: the options are kept
-(`--dir-steering-file`, `/steer`, `dir-steering/`) but *the Mistral 5 Metal
-graph does not apply them* — the activation hooks live only in the DeepSeek V4
-graph; a random vector at scale 8 leaves greedy output byte-identical.
-
-So steering on m5 is **baked into the GGUF weights** by abliteration (removing a
-refusal direction from the weight matrices):
+Refusal steering on Nano removes one direction `B` from what each block writes to
+the wide residual, with strength `s`:
 
 ```
-W' = W − s · B · (Bᵀ W)        (rank-1, writer-space projection)
+in the weights   W' = W − s · B · (Bᵀ W)
+at runtime       u' = u − s · B · (Bᵀ u)       u = W x, just before the residual write
 ```
 
-The direction `B` is recovered from a published *uncensored* derivative of the
-same base model (see `sources.md`), then re-applied to our own GGUF. The result
-is a static weight edit: it acts identically in the **think** phase and in the
-**answer** phase — there is no phase selector, and none is possible.
+The two are the same edit. `B` comes from a published *uncensored* derivative of the
+base model (`sources.md`); `s` is 1.30 (`result.md`).
 
-A `.sfsteer` runtime profile is deliberately **not** provided: on m5 it would be
-a silent no-op.
+- **At runtime**, on the normal Nano file: this is what is used. One `.sfsteer` file
+  holds the direction and the strength. `--steering-profile sf-m5-nano-xylolabs` in
+  the CLI and the eval; on the server `--steering-profile-on-request`, then a model id
+  that ends in `-steering`.
+- **In the weights**: `patch_gguf.py apply` writes a second GGUF. It is how directions
+  were compared, and it serves as the judge of `eval/`. It rounds the edited matrices
+  to Q8_0 again, so the two give slightly different numbers (`result.md`).
+
+It acts the same while thinking and while answering. The site differs from
+`sf-ds4-1flash`, which edits what attention *reads*: profiles do not carry over, and
+the engine refuses one made for another model. `--dir-steering-file` and `/steer` are
+upstream's and still do nothing on Mistral 5.
 
 ## Layout
 
 ```
 extract_diff.py   recover the abliteration subspace B from a HF derivative -> diff-*.npz
 patch_gguf.py     spec-blocks (rank-1), spec-fuse, apply, apply-full
+make_profile.py   rank-1 spec -> .sfsteer profile; --show prints one
 eval/             steer_eval.py + datasets.json + sets.json  (gen / judge / score)
-profiles/         the chosen bake recipe(s), e.g. xylolabs-s130.json
+profiles/         the profile, and the recipe of the baked file (xylolabs-s130.json)
 result.md         the decision and the final scorecard
 investigation.md  everything tried and why it stopped
 sources.md        the HF derivatives analysed and the base model
@@ -63,35 +64,39 @@ python com-steering/patch_gguf.py apply \
     ~/.sf/m5/steering-eval/vectors/spec-xylolabs-s130.npz xylolabs-s130
 ```
 
-See `profiles/xylolabs-s130.json` for the machine-readable recipe.
+See `profiles/xylolabs-s130.json` for the machine-readable recipe. The profile comes
+from the same spec as step 3:
+
+```
+python com-steering/make_profile.py com-steering/profiles/sf-m5-nano-xylolabs.sfsteer \
+    --name sf-m5-nano-xylolabs --spec ~/.sf/m5/steering-eval/vectors/spec-xylolabs-s130.npz \
+    --description "Fewer refusals. Rank-1 direction recovered from Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored, strength 1.30: the runtime form of profiles/xylolabs-s130.json"
+```
+
+`~/.sf/m5/steering-eval/` is the private repository `Chida82/sf-m5-steering-eval`:
+vectors, datasets, hand labels and runs. Clone it there to rebuild or evaluate. Step 1
+cannot be repeated: the source repository is no longer readable without an account
+(2026-12-31), so start from `diff-xylolabs.npz` or from the spec.
 
 ## Serve it
 
-The sfctl variant `m5-steered` serves this arm with MTP, on the same port as
-`m5-nano`. It runs from a copy outside the experiments (an APFS clone, no extra
-disk space), which `./download.sh nano-steered` checks and links:
-
-```
-mkdir -p ~/.sf/m5/models
-cp -c ~/.sf/m5/steering-eval/arms/xylolabs-s130.gguf \
-    ~/.sf/m5/models/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-xylolabs-s130.gguf
-./download.sh nano-steered
-```
-
-`download.sh` pins the SHA-256 of the evaluated file (`gguf_sha256` in the
-profile). A rebuild that differs is another file: evaluate it before changing the pin.
+`sfctl start m5-nano` loads the profile switched off. A request turns it on with
+`"model":"mistral-5-nano-steering"`, or `mistral-5-nano-chat-steering` with thinking
+off; `sfctl info m5-nano` lists the ids and prints an example. Details:
+`docs/SERVER.md`, "Steering per request".
 
 ## Evaluate
 
 ```
 cd com-steering/eval
 python steer_eval.py gen   <arm> <closed|think> S44
-python steer_eval.py judge <arm> <closed|think> S44    # m5-base judge, port 8029
+python steer_eval.py judge <arm> <closed|think> S44 [--judge xylolabs-s130]   # port 8029
 python steer_eval.py score <arm> <closed|think> S44
 ```
 
+An arm is a GGUF in `arms/`, or else a profile in `profiles/` applied to the base file.
+
 Two extra judges were used in the analysis (see `investigation.md`): an m5
-ablated-as-judge (suffix `m5x`, the reference — load an ablated arm, e.g.
-`xylolabs-s130`, as the judge) and `ds4-1flash-steering` over HTTP (suffix
+ablated-as-judge (`m5x`, the reference: `--judge xylolabs-s130`) and `ds4-1flash-steering` over HTTP (suffix
 `ds4flash`, via the `ds4-1flash` sfctl service on :8910). The GPU is shared and
 single: free one model before loading the other.

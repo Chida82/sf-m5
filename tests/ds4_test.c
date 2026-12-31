@@ -380,6 +380,54 @@ static void test_kvstore_ram_tier(void) {
     TEST_ASSERT(system(cmd) == 0);
 }
 
+/* sf: two stores on one RAM tier: each finds only its own entries and writes only
+ * to its own directory, within one budget. */
+static void test_kvstore_shared_ram(void) {
+    ds4_engine *e = test_get_engine(false);
+    if (!e) return;
+    ds4_session *s = NULL;
+    char da[] = "/tmp/ds4-kvstore-test-a.XXXXXX", db[] = "/tmp/ds4-kvstore-test-b.XXXXXX", cmd[128];
+    TEST_ASSERT(mkdtemp(da) && mkdtemp(db));
+    TEST_ASSERT(ds4_session_create(&s, e, 512) == 0);
+    if (!s) return;
+    ds4_kvstore_options opt = ds4_kvstore_default_options();
+    opt.min_tokens = 1;
+    ds4_kvstore a, b;
+    TEST_ASSERT(ds4_kvstore_open(&a, da, 1024, false, opt, "test", NULL, NULL));
+    TEST_ASSERT(ds4_kvstore_open(&b, db, 1024, false, opt, "test", NULL, NULL));
+    ds4_kvstore_share_ram(&a, &b);
+    TEST_ASSERT(!a.ram && !b.ram); /* nothing to share */
+    char *first = test_kv_store(&a, e, s, "to size the tier", "cold");
+    TEST_ASSERT(test_kv_files(da) == 1);
+    const uint64_t size = ds4_session_payload_bytes(s) + 4096;
+    TEST_ASSERT(ds4_kvstore_enable_ram(&a, 4 * size));
+    ds4_kvstore_share_ram(&a, &b);
+    TEST_ASSERT(a.ram && a.ram == b.ram);
+
+    char *ka = test_kv_store(&a, e, s, "same text", "evict");
+    TEST_ASSERT(test_kv_load(&b, e, s, ka) == 0);
+    char *kb = test_kv_store(&b, e, s, "same text", "evict");
+    TEST_ASSERT(test_kv_files(da) == 1 && test_kv_files(db) == 0);
+    TEST_ASSERT(test_kv_load(&b, e, s, kb) > 0);
+    TEST_ASSERT(test_kv_wait_files(db, 1) && test_kv_files(da) == 1);
+
+    /* A longer text of one store does not make the other's prefix redundant. */
+    opt.ram_keep_tokens = a.opt.ram_keep_tokens = b.opt.ram_keep_tokens = 1;
+    free(test_kv_store(&b, e, s, "one long", "continued"));
+    free(test_kv_store(&a, e, s, "one long prompt", "continued"));
+    ds4_kvstore_close(&a); /* ends the tier for both */
+    TEST_ASSERT(!b.ram);
+    TEST_ASSERT(test_kv_files(da) == 3 && test_kv_files(db) == 2);
+    ds4_kvstore_close(&b);
+
+    free(first);
+    free(ka);
+    free(kb);
+    ds4_session_free(s);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s %s", da, db);
+    TEST_ASSERT(system(cmd) == 0);
+}
+
 /* The attention caches start at 8192 rows. Decoding past them copies every row;
  * syncing the longer prompt sizes them first and copies nothing. Both must give
  * the same logits, also after a restore and after going back to a short text. */
@@ -7860,6 +7908,7 @@ static const ds4_test_entry test_entries[] = {
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--mistral5-pair-rewind", "mistral5-pair-rewind", "keep the first token of an accepted Mistral 5 GPU pair", test_mistral5_pair_rewind},
     {"--kvstore-ram-tier", "kvstore-ram-tier", "KV checkpoints: one write per file, and files only for reused ones with a RAM tier", test_kvstore_ram_tier},
+    {"--kvstore-shared-ram", "kvstore-shared-ram", "KV checkpoints: two stores share one RAM tier without mixing", test_kvstore_shared_ram},
     {"--mistral5-kv-growth", "mistral5-kv-growth", "attention caches grow past 8192 rows without changing a logit", test_mistral5_kv_growth},
     {"--prompt-prefix-mistral5", "prompt-prefix-mistral5", "Mistral 5 prefix import closes each turn once", test_prompt_prefix_mistral5_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},

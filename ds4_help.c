@@ -200,8 +200,16 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_t
     fputc('\n', fp);
 }
 
-static void print_steering(FILE *fp, const help_colors *c) {
+static void print_steering(FILE *fp, const help_colors *c, ds4_help_tool tool) {
     title(fp, c, "Directional Steering");
+    if (tool != DS4_HELP_SERVER)
+        opt(fp, c, "--steering-profile NAME|FILE", "Steer every prompt with one .sfsteer file, or a name in com-steering/profiles. The only steering Mistral 5 applies.");
+    else
+        opt(fp, c, "--steering-profile-on-request NAME|FILE", "Load one .sfsteer file, or a name in com-steering/profiles, off by default: a request turns it on with a -steering model id (mistral-5-nano-steering, mistral-5-nano-chat-steering). The only steering Mistral 5 applies.");
+    if (tool == DS4_HELP_EVAL) {
+        fputc('\n', fp);
+        return;
+    }
     opt(fp, c, "--dir-steering-file FILE", "Load one f32 direction vector per layer.");
     opt(fp, c, "--dir-steering-ffn F", "Apply steering after FFN outputs. Default with file: 1");
     opt(fp, c, "--dir-steering-attn F", "Apply steering after attention outputs. Default: 0");
@@ -302,8 +310,8 @@ static void print_server_thinking(FILE *fp, const help_colors *c) {
 
 static void print_kv_cache(FILE *fp, const help_colors *c) {
     title(fp, c, "Disk KV Cache");
-    opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR.");
-    opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default when enabled: 4096");
+    opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR. With --steering-profile-on-request, steered requests use DIR/steering, emptied when the profile changes.");
+    opt(fp, c, "--kv-disk-space-mb N", "Disk budget, for each store when a steering profile is loaded. Default when enabled: 4096");
     opt(fp, c, "--kv-ram-space N[MB|GB]", "Keep new checkpoints in RAM and write only reused or long ones to disk. Default: 0 (off)");
     opt(fp, c, "--kv-cache-min-tokens N", "Do not save/load checkpoints shorter than N. Default: 512");
     opt(fp, c, "--kv-cache-cold-max-tokens N", "Save cold first prompts up to N tokens. 0 disables. Default: 30000");
@@ -365,7 +373,7 @@ static bool tool_has_topic(ds4_help_tool tool, const char *topic) {
     if (streq(topic, "sampling"))
         return tool == DS4_HELP_DS4 || tool == DS4_HELP_EVAL;
     if (streq(topic, "steering"))
-        return tool == DS4_HELP_DS4 || tool == DS4_HELP_SERVER;
+        return tool == DS4_HELP_DS4 || tool == DS4_HELP_SERVER || tool == DS4_HELP_EVAL;
     switch (tool) {
     case DS4_HELP_DS4:
         return streq(topic, "diagnostics") || streq(topic, "commands");
@@ -431,7 +439,10 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
             opt(fp, c, "Metal", "./sf-m5 -m mistral5.gguf --metal -c 100000");
         }
     } else if (topic_is(topic, "steering")) {
-        opt(fp, c, "steer FFN", "./sf-m5 -p \"Write tersely\" --dir-steering-file dir.bin --dir-steering-ffn 0.8");
+        if (tool == DS4_HELP_SERVER)
+            opt(fp, c, "steer Nano", "./sf-m5-server --steering-profile-on-request sf-m5-nano-xylolabs, then send \"model\":\"mistral-5-nano-steering\"");
+        else
+            opt(fp, c, "steer Nano", "./sf-m5 --steering-profile sf-m5-nano-xylolabs -p \"...\"");
     } else if (tool == DS4_HELP_SERVER || topic_is(topic, "api") || topic_is(topic, "kv-cache")) {
         opt(fp, c, "local API", "./sf-m5-server --ctx 100000 --kv-disk-dir ~/.sf/m5/server-kv --kv-disk-space-mb 8192");
         opt(fp, c, "curl", "curl http://127.0.0.1:8000/v1/models");
@@ -453,7 +464,7 @@ static void print_topic(FILE *fp, const help_colors *c, ds4_help_tool tool, cons
     if (streq(topic, "all")) {
         print_model_runtime(fp, c, tool, true);
         if (tool_has_topic(tool, "sampling")) print_sampling(fp, c, true, tool);
-        if (tool_has_topic(tool, "steering")) print_steering(fp, c);
+        if (tool_has_topic(tool, "steering")) print_steering(fp, c, tool);
         print_distributed(fp, c);
         if (tool == DS4_HELP_DS4) {
             print_cli_specific(fp, c, true);
@@ -472,7 +483,7 @@ static void print_topic(FILE *fp, const help_colors *c, ds4_help_tool tool, cons
 
     if (streq(topic, "runtime")) print_model_runtime(fp, c, tool, true);
     else if (streq(topic, "sampling")) print_sampling(fp, c, true, tool);
-    else if (streq(topic, "steering")) print_steering(fp, c);
+    else if (streq(topic, "steering")) print_steering(fp, c, tool);
     else if (streq(topic, "distributed")) print_distributed(fp, c);
     else if (tool == DS4_HELP_DS4 && streq(topic, "diagnostics")) print_cli_diagnostics(fp, c);
     else if (tool == DS4_HELP_DS4 && streq(topic, "commands")) print_cli_commands(fp, c);

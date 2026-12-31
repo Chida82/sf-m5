@@ -89,6 +89,45 @@ tokens. `--mixed-prefill-quantum N` changes that interval for testing.
 Session-batched serving uses ordinary target decoding; MTP is not used while
 session batching is active.
 
+## Steering per request
+
+```sh
+./sf-m5-server -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --steering-profile-on-request sf-m5-nano-xylolabs
+```
+
+`--steering-profile-on-request NAME|FILE` loads a steering profile
+(`com-steering/`: Nano refuses less) and leaves it off. A request turns it on by
+ending its model id in `-steering`:
+
+| Model id | Thinking | Steering |
+|---|---|---|
+| `mistral-5-nano` | on | off |
+| `mistral-5-nano-chat` | off | off |
+| `mistral-5-nano-steering` | on | on |
+| `mistral-5-nano-chat-steering` | off | on |
+
+```sh
+curl http://127.0.0.1:8006/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mistral-5-nano-steering","messages":[{"role":"user","content":"..."}]}'
+```
+
+The ending only adds steering: thinking fields and `reasoning_effort` work as with
+the plain id. `/v1/models` lists the `-steering` ids only while a profile is
+loaded. Requests without the ending run the unsteered model, with the same output
+as a server without a profile.
+
+A `-steering` id on a server without a profile, or on an unknown base id, gets a
+400, so a client never believes it is steered when it is not. `--steering-profile`
+belongs to the CLI and the eval; the server refuses it, and refuses the profile
+with tensor-parallel and distributed roles.
+
+A conversation in memory belongs to one setting. With one session, a client that
+alternates steered and plain requests has its prompt read again at each change,
+unless the disk cache holds it; `--batched-session 2` keeps both in memory, without
+MTP. The log line of a steered request carries `STEER`, the trace `steering: on`.
+
 ## Images
 
 The Mistral 5 GGUFs include the encoder; the server loads it at startup.
@@ -154,6 +193,13 @@ Quantization variants may share compatible prefixes. Add
 `--kv-cache-reject-different-quant` for same-quant reuse only.
 Cache files contain prompt text and model state: treat the directory as
 private. It is disposable; stop the server before clearing it.
+
+With `--steering-profile-on-request`, steered requests use only `<dir>/steering/`
+and plain ones only `<dir>` itself. `<dir>/steering/PROFILE` records the SHA-1 of
+the profile: when the profile changes, the next start deletes the checkpoints
+(`<40 hex>.kv`, nothing else) in that folder. Each of the two stores applies
+`--kv-disk-space-mb` on its own, so together they can take twice as much;
+`--kv-ram-space` is one budget for both.
 
 ## Log files
 

@@ -2153,6 +2153,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.prefill_chunk = (uint32_t)v;
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--steering-profile")) {
+            c.engine.steering_profile = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--expert-profile")) {
             c.engine.expert_profile_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {

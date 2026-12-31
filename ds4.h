@@ -153,6 +153,7 @@ typedef struct {
     const char *expert_profile_path;
     float directional_steering_attn;
     float directional_steering_ffn;
+    const char *steering_profile; /* sf: an .sfsteer file, or a name in com-steering/profiles */
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
     int ssd_streaming_keep_locked_sec; /* 0: the default, 120 s; negative: off */
@@ -456,6 +457,12 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
         char *err, size_t errlen);
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt);
 bool ds4_session_checkpoint_valid(const ds4_session *s);
+/* sf: per-session switch of the loaded steering profile, on at creation. A change
+ * drops the session's live KV. Returns 0 on success. */
+int ds4_session_set_steering(ds4_session *s, bool on);
+bool ds4_session_steering(const ds4_session *s);
+const char *ds4_engine_steering_profile_path(const ds4_engine *e);
+void ds4_session_set_test_steering(ds4_session *s, bool on);
 /* Test helpers (ds4-test): allocate a session shell holding only the given
  * checkpoint tokens, for server-side routing/probe unit tests.  Not usable
  * for inference; free with ds4_session_free_test_checkpoint(). */
