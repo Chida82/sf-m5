@@ -36896,7 +36896,9 @@ static bool ds4_sessions_eval_batch_metal_supported(
             ds4_session_is_cpu(s) || !s->checkpoint_valid) {
             return false;
         }
-        if (s->graph.ssd_streaming) {
+        /* sf: the native batch encodes the DeepSeek V4 graph, which Mistral sessions
+         * never allocate; they take turns instead. Same defect in upstream. */
+        if (s->m5_graph_ready || s->graph.ssd_streaming) {
             return false;
         }
     }
