@@ -45,5 +45,6 @@
 - [x] 4.2 `com-steering/`: name that repository and the sources' revisions; add the missing `kpi.md`
 - [x] 4.3 Verify in an empty folder: a clone of the private repository rebuilds the profile, byte for byte
       *Done with the spec in the private repository; the step before it (`extract_diff.py`) can no longer be repeated.*
-- [ ] 4.4 After the merge and `sfctl update m5`: a steered and a plain request on the service
-- [ ] 4.5 Give the owner the list to delete: the baked GGUF and its link in `serve/gguf`, `kv-steered/`, `steering-eval/`
+- [x] 4.4 After the merge and `sfctl update m5`: a steered and a plain request on the service
+- [x] 4.5 Give the owner the list to delete: the baked GGUF and its link in `serve/gguf`, `kv-steered/`, `steering-eval/`
+      *Deleted on 2026-12-31 with the owner's go-ahead, after the check on the service. The baked GGUF, which is also the `m5x` judge, is rebuilt with `patch_gguf.py apply`; the data is in the private repository.*
