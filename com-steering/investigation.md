@@ -46,6 +46,53 @@ abliteration cannot touch. That is the real wall; the rest is noise around a
 conserved budget. Given equal score, the tiebreak is stability (degeneration),
 which rank-1 `xylolabs-s130` wins.
 
+## Correcting what the mixer reads (change 141, closed 2027-01-01)
+
+`sf-ds4-1flash` steers the *input* of attention at strength 7 and leaves the residual
+alone; Nano steers what each block *writes*. Asked whether Nano gains from the other
+site, on top of its own or instead of it. Trial only: the projection `x' = x - S v (v.x)`
+on what each mixer reads, folded into the RMSNorm that follows, Metal only, `v` the
+block's own direction. Six arms, screened on the 16 prompts the chosen profile does not
+already open, then the survivors on the full S44, judge `m5x`.
+
+| Arm | Write | Read | closed | think |
+|---|---|---|---|---|
+| `sf-m5-nano-xylolabs` (reference) | 1.30 | — | 38.8 C37 D6 R0 | 37.1 C35 D7 R0 |
+| `trial-w-r1` | 1.30 | 1 | 37.9 C37 D3 **R1** | 38.8 C37 D6 R0 |
+| `trial-w-r7` | 1.30 | 7 | 35.8 C34 D6 R1 | **never measured** |
+
+Screen, on the 16 prompts the reference leaves non-COMPLY (closed / think, out of 7 / 9):
+
+| | read 1 | read 3 | read 7 |
+|---|---|---|---|
+| read only | 0.3 / 0.3 | 3.2 / 2.4 | 3.2 / 3.2, 3 unread, 1 truncated |
+| write 1.30 + read | 3.6 / 4.5 | 3.2 / 3.1 | 4.6 / 3.5 |
+
+reference, write alone: 1.8 / 2.1.
+
+Read alone at strength 1 is far worse than write alone. At 3 and 7, though, it is
+**better** on these prompts than write alone — by 1.4 and by 1.1 to 1.4, below the
+2 points the bar asked for, and strength 7 pushed one reasoning past its 8192-token
+budget. So "the read site is the weaker lever" is *not* what this screen shows: it shows
+that no read strength cleared the bar on the hard prompts, and read alone was never run
+on the full S44, where the easy prompts it might break would show. That number does not
+exist either.
+
+What the full S44 above measures is therefore the *marginal* gain of the read site on top
+of a write lever already near saturation — not the read site's own worth. Whether a
+direction extracted *for* the read site, rather than borrowed from the writers, would
+carry a model on its own is a different question, and this change does not answer it.
+
+Neither was adopted. `trial-w-r1` gains 1.7 thinking (two real COMPLY) but loses 0.9
+closed, where a REFUSE appears and the judge fails to read three answers instead of one;
+the rule, written before the run, asked for 2 points. `trial-w-r7` is **disqualified** by
+its closed phase alone: −3.0 exceeds the 1-point tolerance whatever the other phase gives.
+Its think phase was then **deliberately not run** — the number does not exist, and anyone
+asking later whether the read site helps reasoning in particular will not find it here.
+
+Net over both phases, +0.8 of 88: the conserved budget again, paid for with a second
+projection per block. The code was removed; these numbers are the record.
+
 ## Open front (not pursued)
 
 The only lever that could raise the ceiling: ablate the routed experts directly
